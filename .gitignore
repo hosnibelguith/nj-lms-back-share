@@ -1,6 +1,4 @@
 # Environment & secrets
-.env
-.env.*
 !.env.example
 
 # Python
@@ -49,6 +47,7 @@ htmlcov/
 .DS_Store
 Thumbs.db
 .idea/
-.vscode/
 *.swp
 *.swo
+config.bat
+node_modules
