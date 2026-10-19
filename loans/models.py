@@ -184,6 +184,7 @@ class Loan(models.Model):
     fee = models.DecimalField(max_digits=10, decimal_places=2, default=0, help_text="Total fee charged")
     total_amount = models.DecimalField(max_digits=10, decimal_places=2, help_text="Principal + Fee")
     balance = models.DecimalField(max_digits=10, decimal_places=2, help_text="Remaining balance")
+    collections_recovered_at = models.DateTimeField(null=True, blank=True)
     pricing_brokerage_percent = models.DecimalField(
         max_digits=6,
         decimal_places=2,
@@ -555,6 +556,8 @@ class Loan(models.Model):
     def reactivate(self, user=None, notes=''):
         """Reactivate a stopped loan so a new payment agreement can be scheduled."""
         previous_status = self.status
+        if previous_status == 'stopped':
+            self.collections_recovered_at = timezone.now()
         self.status = 'active'
         self.is_active = True
         self._activity_actor = user

@@ -4,7 +4,7 @@ from decimal import Decimal
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from accounts.models import Customer, User
+from accounts.models import Customer, Lender, User
 from loans.collection_policy import (
     AUTO_STOP_MODE_AFTER_MISSED,
     AUTO_STOP_MODE_MANUAL,
@@ -19,7 +19,9 @@ from loans.services import LoanService
 
 class CollectionPolicyTests(APITestCase):
     def setUp(self):
+        lender = Lender.objects.create(name="Regression tests", slug="regression-tests")
         self.staff = User.objects.create_user(
+            lender=lender,
             email="collection-policy@example.com",
             password="password123",
             full_name="Policy Admin",
@@ -28,6 +30,7 @@ class CollectionPolicyTests(APITestCase):
             permission_level=4,
         )
         self.agent = User.objects.create_user(
+            lender=lender,
             email="collection-agent@example.com",
             password="password123",
             full_name="Policy Agent",
@@ -36,6 +39,7 @@ class CollectionPolicyTests(APITestCase):
             permission_level=2,
         )
         self.customer = Customer.objects.create(
+            lender=lender,
             first_name="Policy",
             last_name="Customer",
             email="policy-customer@example.com",

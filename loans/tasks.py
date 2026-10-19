@@ -4,6 +4,7 @@ Simplified Loan Tasks - Only Loan and Payment models.
 """
 from celery import shared_task
 from django.utils import timezone
+from django.db import transaction
 from datetime import timedelta
 import logging
 import uuid
@@ -105,7 +106,7 @@ def process_scheduled_payments(tenant_database_alias: str = None):
 
 
 @shared_task
-def check_defaulted_loans(tenant_database_alias: str = None):
+def check_defaulted_loans(tenant_database_alias: str = None, *, loan_ids=None):
     """
     Check for loans that should be marked as defaulted.
     A loan is defaulted after 3+ NSF payments.
@@ -115,15 +116,24 @@ def check_defaulted_loans(tenant_database_alias: str = None):
     from .collection_policy import should_enter_collections, should_stop_collections
 
     changed = 0
-    for loan in Loan.objects.filter(status__in=['active', 'defaulted']):
-        if should_stop_collections(loan, ''):
-            loan.mark_stopped(notes='Auto-stopped after missed collections')
-            changed += 1
-            logger.warning("Loan %s stopped (missed collections)", loan.id)
-        elif loan.status == 'active' and should_enter_collections(loan, ''):
-            loan.mark_defaulted(notes='Moved to collections after missed payment')
-            changed += 1
-            logger.warning("Loan %s moved to collections", loan.id)
+    candidates = Loan.objects.filter(status__in=['active', 'defaulted'])
+    if loan_ids is not None:
+        candidates = candidates.filter(pk__in=loan_ids)
+    for loan_id in candidates.values_list('pk', flat=True):
+        with transaction.atomic():
+            loan = Loan.objects.select_for_update().filter(
+                pk=loan_id, status__in=['active', 'defaulted'],
+            ).first()
+            if loan is None:
+                continue
+            if should_stop_collections(loan, ''):
+                loan.mark_stopped(notes='Auto-stopped after missed collections')
+                changed += 1
+                logger.warning("Loan %s stopped (missed collections)", loan.id)
+            elif loan.status == 'active' and should_enter_collections(loan, ''):
+                loan.mark_defaulted(notes='Moved to collections after missed payment')
+                changed += 1
+                logger.warning("Loan %s moved to collections", loan.id)
 
     logger.info("Updated %s loans from collection policy", changed)
     return changed

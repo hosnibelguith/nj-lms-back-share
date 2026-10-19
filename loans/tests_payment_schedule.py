@@ -7,7 +7,7 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from accounts.models import Customer, User
+from accounts.models import Customer, Lender, User
 from banking.models import BankAccount, BankConnection
 from loans.business_calendar import (
     INSTRUCTION_SEND_TIME,
@@ -32,7 +32,9 @@ def toronto_dt(year, month, day, hour, minute=0):
 @override_settings(TIME_ZONE="America/Toronto", USE_TZ=True)
 class PaymentScheduleDateLogicTests(APITestCase):
     def setUp(self):
+        lender = Lender.objects.create(name="Regression tests", slug="regression-tests")
         self.staff = User.objects.create_user(
+            lender=lender,
             email="holiday-agent@example.com",
             password="password123",
             full_name="Holiday Agent",
@@ -41,6 +43,7 @@ class PaymentScheduleDateLogicTests(APITestCase):
             permission_level=4,
         )
         self.customer = Customer.objects.create(
+            lender=lender,
             first_name="Holiday",
             last_name="Customer",
             email="holiday-customer@example.com",
@@ -167,7 +170,7 @@ class PaymentScheduleDateLogicTests(APITestCase):
         self.assertEqual(dates[2], date(2026, 3, 31))
 
     def test_adjust_schedule_twice_monthly_requires_two_days(self):
-        start_date = date(2026, 8, 7)
+        start_date = timezone.localdate() + timedelta(days=14)
         rejected = self.client.patch(
             f"/api/loans/{self.loan.id}/adjust-schedule/",
             {

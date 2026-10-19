@@ -15,7 +15,7 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from accounts.models import Customer, CustomerDocument, User
+from accounts.models import Customer, CustomerDocument, Lender, User
 from banking.models import BankAccount, BankConnection
 from communications.models import Communication, CommunicationTemplate
 
@@ -3631,7 +3631,9 @@ class PaymentScheduleIntegrityTests(APITestCase):
     """
 
     def setUp(self):
+        lender = Lender.objects.create(name="Schedule integrity", slug="schedule-integrity")
         self.staff = User.objects.create_user(
+            lender=lender,
             email="schedule-integrity@example.com",
             password="password123",
             full_name="Schedule Agent",
@@ -3640,12 +3642,14 @@ class PaymentScheduleIntegrityTests(APITestCase):
             permission_level=4,
         )
         self.portal_user = User.objects.create_user(
+            lender=lender,
             email="schedule-customer@example.com",
             password="password123",
             full_name="Schedule Customer",
             user_type="customer",
         )
         self.customer = Customer.objects.create(
+            lender=lender,
             portal_user=self.portal_user,
             first_name="Schedule",
             last_name="Customer",
@@ -3755,7 +3759,7 @@ class PaymentScheduleIntegrityTests(APITestCase):
         self.assertEqual(response.status_code, 400, response.data)
         self.assertTrue(Payment.objects.filter(pk=payment.pk).exists())
 
-    def test_adjust_clears_failed_and_nsf_then_rebuilds_without_duplicates(self):
+    def test_adjust_preserves_failed_and_nsf_then_rebuilds_without_duplicates(self):
         completed = self._add_payment("100.00", days=-14, status="completed")
         failed = self._add_payment("147.18", status="failed")
         nsf = self._add_payment("147.18", days=14, status="nsf")
@@ -3774,8 +3778,8 @@ class PaymentScheduleIntegrityTests(APITestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.loan.refresh_from_db()
         self.assertTrue(Payment.objects.filter(pk=completed.pk, status="completed").exists())
-        self.assertFalse(Payment.objects.filter(pk=failed.pk).exists())
-        self.assertFalse(Payment.objects.filter(pk=nsf.pk).exists())
+        self.assertTrue(Payment.objects.filter(pk=failed.pk, status="failed", amount=failed.amount).exists())
+        self.assertTrue(Payment.objects.filter(pk=nsf.pk, status="nsf", amount=nsf.amount).exists())
         self.assertFalse(Payment.objects.filter(pk=scheduled.pk).exists())
         rebuilt = list(
             self.loan.payments.filter(status="scheduled").order_by("scheduled_date", "created_at")
@@ -3819,7 +3823,7 @@ class PaymentScheduleIntegrityTests(APITestCase):
             format="json",
         )
         self.assertEqual(ok.status_code, 200, ok.data)
-        self.assertFalse(Payment.objects.filter(pk=pending.pk).exists())
+        self.assertTrue(Payment.objects.filter(pk=pending.pk, status="failed", amount=pending.amount).exists())
         self.assertFalse(self.loan.payments.filter(status="pending").exists())
 
     def test_balloon_edit_removes_trailing_stub_and_single_terminal_zero(self):

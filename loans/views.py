@@ -1236,6 +1236,11 @@ class LoanViewSet(viewsets.ModelViewSet):
 
         try:
             with transaction.atomic():
+                loan = Loan.objects.select_for_update().get(pk=loan.pk)
+                if loan.status != 'stopped':
+                    raise ValueError('Only stopped loans can be reactivated')
+                if loan.collection_payments.filter(status='processing').exists():
+                    raise ValueError('Resolve processing collections before reactivating the loan.')
                 loan.reactivate(
                     user=request.user,
                     notes=serializer.validated_data.get('notes', '')

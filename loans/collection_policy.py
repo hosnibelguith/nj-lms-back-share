@@ -71,7 +71,7 @@ def is_account_closed_reason(reason: str | None) -> bool:
     return classify_failure_reason(reason) == 'account_closed'
 
 
-def loan_failure_counts(loan) -> dict:
+def loan_failure_counts(loan, *, since_recovery=False) -> dict:
     counts = {
         'nsf': 0,
         'stop_payment': 0,
@@ -80,6 +80,9 @@ def loan_failure_counts(loan) -> dict:
         'total': 0,
     }
     collections = loan.collection_payments.filter(status__in=['failed', 'returned'])
+    if since_recovery and loan.collections_recovered_at:
+        # Delayed returns belong to the agreement under which the attempt began.
+        collections = collections.filter(initiated_at__gt=loan.collections_recovered_at)
     for collection in collections:
         kind = classify_failure_reason(collection.failure_reason)
         counts[kind] += 1
@@ -113,7 +116,7 @@ def should_stop_collections(loan, reason: str | None) -> bool:
     """True when Zum collections must stop (closed account, or N missed)."""
     if is_account_closed_reason(reason):
         return True
-    counts = loan_failure_counts(loan)
+    counts = loan_failure_counts(loan, since_recovery=True)
     if counts.get('account_closed'):
         return True
     if auto_stop_mode() != AUTO_STOP_MODE_AFTER_MISSED:
@@ -127,7 +130,7 @@ def should_enter_collections(loan, reason: str | None) -> bool:
         return False
     if should_stop_collections(loan, reason):
         return False
-    return loan_failure_counts(loan)['total'] >= 1
+    return loan_failure_counts(loan, since_recovery=True)['total'] >= 1
 
 
 def should_auto_stop_loan(loan, reason: str | None) -> bool:

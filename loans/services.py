@@ -2847,6 +2847,16 @@ class LoanService:
                 return Decimal('0.00')
         return Decimal('0.00')
 
+    ARCHIVED_FAILURE_FEE_MARKER = '[Fee included in restarted agreement]'
+
+    @staticmethod
+    def collection_fee_history_payments(loan):
+        """Include archived fee evidence without scheduling or charging it twice."""
+        return loan.payments.filter(
+            ~models.Q(status='cancelled')
+            | models.Q(status='cancelled', notes__contains=LoanService.ARCHIVED_FAILURE_FEE_MARKER)
+        )
+
     @staticmethod
     def _failed_payment_interest_section(loan: Loan, planned_interest: Decimal) -> dict:
         """Fees and updated interest for loans that have a failed/NSF payment.
@@ -2856,7 +2866,7 @@ class LoanService:
         figure with the NSF fees removed (original planned + extra interest).
         """
         money = LoanService.money
-        payments = list(loan.payments.exclude(status='cancelled'))
+        payments = list(LoanService.collection_fee_history_payments(loan))
         has_failed_payments = any(
             payment.status in ('failed', 'nsf') for payment in payments
         )
@@ -3724,6 +3734,10 @@ class LoanService:
         from .collection_policy import should_enter_collections, should_stop_collections
 
         failure_reason = reason or collection.failure_reason
+        if (loan.collections_recovered_at is not None
+                and collection.initiated_at <= loan.collections_recovered_at):
+            # Preserve the financial return, without undoing a later agreement.
+            return fee_payment
         if loan.status == 'stopped' or should_stop_collections(loan, failure_reason):
             loan.mark_stopped(notes=f'Collections stopped: {failure_reason or "missed collections"}')
         elif loan.status == 'active' and should_enter_collections(loan, failure_reason):
@@ -3734,7 +3748,7 @@ class LoanService:
     @staticmethod
     def _applied_collection_failure_ids(loan: Loan) -> set[str]:
         ids = set()
-        for payment in loan.payments.exclude(status='cancelled'):
+        for payment in LoanService.collection_fee_history_payments(loan):
             ids.update(LoanService._collection_failure_ids_from_payment(payment))
         return ids
 
@@ -3742,7 +3756,7 @@ class LoanService:
     def _applied_collection_failure_fee_ids(loan: Loan) -> set[str]:
         """Collection ids that already have an NSF extra row, not just recovery."""
         ids = set()
-        for payment in loan.payments.exclude(status='cancelled'):
+        for payment in LoanService.collection_fee_history_payments(loan):
             if not LoanService.is_collection_failure_extra_payment(payment):
                 continue
             ids.update(LoanService._collection_failure_ids_from_payment(payment))
@@ -3752,7 +3766,7 @@ class LoanService:
     def _unlinked_nsf_extra_count(loan: Loan) -> int:
         """Fee extra rows that have no collection-failure id (already-healed orphans)."""
         count = 0
-        for payment in loan.payments.exclude(status='cancelled'):
+        for payment in LoanService.collection_fee_history_payments(loan):
             if not LoanService.is_collection_failure_extra_payment(payment):
                 continue
             if LoanService._collection_failure_ids_from_payment(payment):

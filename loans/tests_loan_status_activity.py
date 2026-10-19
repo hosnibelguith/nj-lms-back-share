@@ -4,7 +4,7 @@ from decimal import Decimal
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from accounts.models import Customer, User
+from accounts.models import Customer, Lender, User
 from activity.models import ActivityHistory
 from loans.models import Loan, Payment
 from loans.services import LoanService
@@ -12,7 +12,9 @@ from loans.services import LoanService
 
 class LoanStatusActivityActorTests(APITestCase):
     def setUp(self):
+        lender = Lender.objects.create(name="Regression tests", slug="regression-tests")
         self.approver = User.objects.create_user(
+            lender=lender,
             email="arki@example.com",
             password="password123",
             full_name="Arki",
@@ -21,6 +23,7 @@ class LoanStatusActivityActorTests(APITestCase):
             permission_level=4,
         )
         self.other_staff = User.objects.create_user(
+            lender=lender,
             email="other.agent@example.com",
             password="password123",
             full_name="Other Agent",
@@ -29,6 +32,7 @@ class LoanStatusActivityActorTests(APITestCase):
             permission_level=4,
         )
         self.customer = Customer.objects.create(
+            lender=lender,
             first_name="Pat",
             last_name="River",
             email="pat.river.status@example.com",
