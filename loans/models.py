@@ -314,9 +314,14 @@ class Loan(models.Model):
             document_type=CustomerDocument.TYPE_GOVERNMENT_ID,
         ).exists()
 
+    @property
+    def government_id_required(self):
+        from .services import LoanService
+        return LoanService._lender_for_customer(self.customer).require_government_id
+
     def status_after_approval(self):
         """Approved loans still missing ID stay off the funding queue."""
-        if self.contract_signed and not self.has_government_id:
+        if self.government_id_required and self.contract_signed and not self.has_government_id:
             return 'pending_id'
         return 'pending_funding'
 
@@ -426,7 +431,7 @@ class Loan(models.Model):
 
         self.contract_signed_at = timezone.now()
         already_approved = bool(self.approved_at) or previous_status == 'pending_funding'
-        if self.has_government_id:
+        if not self.government_id_required or self.has_government_id:
             self.status = 'pending_funding' if already_approved else 'pending'
         else:
             self.status = 'pending_id'
@@ -881,6 +886,7 @@ class LoanStateEvent(models.Model):
     EVENT_CHOICES = [
         ('pending_signature', 'Pending Signature'),
         ('contract_signed', 'Contract Signed'),
+        ('id_requirement_disabled', 'ID Requirement Disabled'),
 
         ('ai_decision', 'AI Decision'),
         ('amount_updated', 'Amount Updated'),

@@ -81,6 +81,34 @@ class PendingIdWorkflowTests(APITestCase):
             collections_account=self.account,
         )
 
+    def test_optional_id_can_sign_approve_and_fund(self):
+        self.lender.require_government_id = False
+        self.lender.save()
+        self.customer.refresh_from_db()
+        self.loan.refresh_from_db()
+        LoanService.sign_customer_contract(self.customer)
+        self.loan.refresh_from_db()
+        self.assertEqual(self.loan.status, 'pending')
+        self.client.force_authenticate(self.portal_user)
+        response = self.client.get('/api/portal/me/dashboard/')
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.data['government_id_required'])
+        self.assertEqual(response.data['portal_state'], 'manual_review')
+        LoanService.approve_loan(self.loan, approved_by=self.staff)
+        self.assertEqual(self.loan.status, 'pending_funding')
+        self.assertNotIn('Government ID must be uploaded before funding.', funding_configuration_ready(self.loan)['blockers'])
+        LoanService.fund_loan(self.loan, method='eft', user=self.staff)
+        self.loan.refresh_from_db()
+        self.assertEqual(self.loan.status, 'active')
+        self.assertFalse(self.loan.has_government_id)
+
+    def test_optional_id_still_requires_contract(self):
+        self.lender.require_government_id = False
+        self.lender.save()
+        self.loan.refresh_from_db()
+        LoanService.approve_loan(self.loan, approved_by=self.staff)
+        self.assertIn('Contract must be signed before funding.', funding_configuration_ready(self.loan)['blockers'])
+
     def test_signing_without_id_moves_to_pending_id(self):
         self.customer.banking_verified = True
         self.customer.save(update_fields=["banking_verified", "updated_at"])

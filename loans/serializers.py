@@ -398,6 +398,7 @@ class CurrentApplicationSerializer(serializers.ModelSerializer):
     ai_decision_display = serializers.CharField(source='get_ai_decision_display', read_only=True)
     formula = LoanFormulaSerializer(read_only=True)
     contract_signed = serializers.BooleanField(read_only=True)
+    government_id_required = serializers.BooleanField(read_only=True)
     has_government_id = serializers.BooleanField(read_only=True)
     collected_amount = serializers.SerializerMethodField()
     previous_loan = serializers.UUIDField(source='previous_loan_id', read_only=True, allow_null=True)
@@ -433,6 +434,7 @@ class CurrentApplicationSerializer(serializers.ModelSerializer):
             'contract_sent_at',
             'contract_signed',
             'contract_signed_at',
+            'government_id_required',
             'has_government_id',
             'created_at',
             'updated_at',
@@ -461,6 +463,7 @@ class CustomerLoanDetailSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     ai_decision_display = serializers.CharField(source='get_ai_decision_display', read_only=True)
     contract_signed = serializers.BooleanField(read_only=True)
+    government_id_required = serializers.BooleanField(read_only=True)
     has_government_id = serializers.BooleanField(read_only=True)
     holiday_warnings = serializers.SerializerMethodField()
     payoff_today = serializers.SerializerMethodField()
@@ -497,6 +500,7 @@ class CustomerLoanDetailSerializer(serializers.ModelSerializer):
             'contract_signed',
             'contract_signed_at',
             'contract_sent_at',
+            'government_id_required',
             'has_government_id',
             'declined_at',
             'decline_reason',
@@ -566,6 +570,7 @@ class LoanSerializer(serializers.ModelSerializer):
     ai_decision_display = serializers.CharField(source='get_ai_decision_display', read_only=True)
     type_display = serializers.CharField(source='get_type_display', read_only=True)
     contract_signed = serializers.BooleanField(read_only=True)
+    government_id_required = serializers.BooleanField(read_only=True)
     has_government_id = serializers.BooleanField(read_only=True)
     holiday_warnings = serializers.SerializerMethodField()
     previous_loan = serializers.UUIDField(source='previous_loan_id', read_only=True, allow_null=True)
@@ -587,6 +592,7 @@ class LoanSerializer(serializers.ModelSerializer):
             'funding_destination_locked_at',
             'collections_account_locked_at',
             'contract_id', 'contract_sent_at', 'contract_signed', 'contract_signed_at',
+            'government_id_required',
             'has_government_id',
             'approved_at', 'approved_by', 'declined_at', 'decline_reason',
             'notes', 'payments', 'holiday_warnings',
@@ -632,6 +638,7 @@ class LoanListSerializer(serializers.ModelSerializer):
     ibv_status = serializers.SerializerMethodField()
     ibv_status_display = serializers.SerializerMethodField()
     contract_signed = serializers.SerializerMethodField()
+    government_id_required = serializers.BooleanField(read_only=True)
     has_government_id = serializers.BooleanField(read_only=True)
     has_funding_failure = serializers.SerializerMethodField()
     funding_failure_reason = serializers.SerializerMethodField()
@@ -665,6 +672,7 @@ class LoanListSerializer(serializers.ModelSerializer):
             'ibv_status_display',
             'contract_signed',
             'contract_signed_at',
+            'government_id_required',
             'has_government_id',
             'is_active',
             'decline_reason',
@@ -1046,6 +1054,7 @@ class CollectionSettingsSerializer(serializers.Serializer):
 
 
 class LendingSettingsSerializer(serializers.Serializer):
+    require_government_id = serializers.BooleanField(required=False)
     nsf_fee_amount = serializers.DecimalField(
         max_digits=10,
         decimal_places=2,

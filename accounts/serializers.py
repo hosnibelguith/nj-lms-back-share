@@ -850,6 +850,7 @@ class CustomerPortalMeSerializer(serializers.ModelSerializer):
 
 
 class CustomerPortalDashboardSerializer(serializers.Serializer):
+    government_id_required = serializers.BooleanField()
     customer = CustomerPortalMeSerializer()
     current_application = serializers.DictField(allow_null=True)
 

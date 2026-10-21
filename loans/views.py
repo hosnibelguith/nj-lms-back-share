@@ -13,7 +13,7 @@ from django.db import transaction
 from django.db.models import Q, Sum, Count, Value, CharField, Exists, OuterRef, Subquery
 from django.db.models.functions import Coalesce, TruncDate, Concat
 
-from accounts.models import Customer
+from accounts.models import Customer, Lender
 from banking.models import BankAccount
 
 from .models import (
@@ -703,7 +703,7 @@ class LoanViewSet(viewsets.ModelViewSet):
             return Response({'error': 'Only signed/approved loans can be funded'}, status=400)
         if not loan.contract_signed:
             return Response({'error': 'Contract must be signed before funding.'}, status=400)
-        if not loan.has_government_id:
+        if loan.government_id_required and not loan.has_government_id:
             return Response({'error': 'Government ID must be uploaded before funding.'}, status=400)
 
         recommended_method = FundingMethodRecommendation.for_date()
@@ -1055,17 +1055,25 @@ class LoanViewSet(viewsets.ModelViewSet):
         serializer = LendingSettingsSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
-        lender.nsf_fee_amount = data['nsf_fee_amount']
-        lender.brokerage_percent = data['brokerage_percent']
-        lender.interest_percent = data['interest_percent']
-        lender.save(
-            update_fields=[
-                'nsf_fee_amount',
-                'brokerage_percent',
-                'interest_percent',
-                'updated_at',
-            ]
-        )
+        with transaction.atomic():
+            lender = Lender.objects.select_for_update().get(pk=lender.pk)
+            was_required = lender.require_government_id
+            for field, value in data.items():
+                setattr(lender, field, value)
+            lender.save(update_fields=[*data.keys(), 'updated_at'])
+            if was_required and not lender.require_government_id:
+                held_loans = Loan.objects.select_for_update().filter(
+                    customer__lender=lender, status='pending_id',
+                )
+                for loan in held_loans:
+                    loan.status = 'pending_funding' if loan.approved_at else 'pending'
+                    loan.save(update_fields=['status', 'updated_at'])
+                    loan.log_state_event(
+                        event_type='id_requirement_disabled',
+                        previous_status='pending_id', new_status=loan.status,
+                        user=request.user,
+                        notes='Government ID requirement disabled in lending settings.',
+                    )
         return Response(LoanService.lending_settings(lender))
 
     @action(detail=False, methods=['get'], url_path='problematic-collections')

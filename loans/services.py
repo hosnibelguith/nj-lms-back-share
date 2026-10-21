@@ -61,6 +61,7 @@ class LoanService:
             else LoanService.DEFAULT_INTEREST_PERCENT
         )
         return {
+            'require_government_id': lender.require_government_id,
             'lender_id': str(lender.id),
             'lender_name': lender.name,
             'lender_slug': lender.slug,
@@ -1033,7 +1034,7 @@ class LoanService:
             raise ValueError(f"Cannot fund loan in status: {loan.status}")
         if not loan.contract_signed:
             raise ValueError('Contract must be signed before funding.')
-        if not loan.has_government_id:
+        if loan.government_id_required and not loan.has_government_id:
             raise ValueError('Government ID must be uploaded before funding.')
 
         from activity.services import actor_label, log_staff_action

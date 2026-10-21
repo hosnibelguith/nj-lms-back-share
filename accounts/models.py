@@ -35,6 +35,7 @@ class Lender(models.Model):
     logo_url = models.URLField(blank=True, default='')
     primary_color = models.CharField(max_length=32, blank=True, default='')
     secondary_color = models.CharField(max_length=32, blank=True, default='')
+    require_government_id = models.BooleanField(default=True)
     nsf_fee_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('50.00'))
     brokerage_percent = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('70.00'))
     interest_percent = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('35.00'))

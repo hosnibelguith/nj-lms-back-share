@@ -56,6 +56,30 @@ class LendingSettingsTests(APITestCase):
             primary_domain="mohawk-test.local",
         )
 
+    def test_id_toggle_releases_holds_and_can_be_reenabled(self):
+        approved = Loan.objects.create(customer=self.customer, principal=500, status='pending_id', approved_at=timezone.now())
+        pending = Loan.objects.create(customer=self.customer, principal=500, status='pending_id')
+        active = Loan.objects.create(customer=self.customer, principal=500, status='active')
+        other = Lender.objects.create(name='Other', slug='other-id')
+        other_customer = Customer.objects.create(lender=other, first_name='Other', last_name='Client')
+        unrelated = Loan.objects.create(customer=other_customer, principal=500, status='pending_id')
+        self.client.force_authenticate(self.admin)
+        payload = {'nsf_fee_amount': '50.00', 'brokerage_percent': '70.00', 'interest_percent': '35.00', 'require_government_id': False}
+        response = self.client.patch('/api/loans/lending-settings/', payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(response.data['require_government_id'])
+        for loan, expected in [(approved, 'pending_funding'), (pending, 'pending'), (active, 'active'), (unrelated, 'pending_id')]:
+            loan.refresh_from_db()
+            self.assertEqual(loan.status, expected)
+        payload['require_government_id'] = True
+        response = self.client.patch('/api/loans/lending-settings/', payload, format='json')
+        self.assertEqual(response.status_code, 200)
+        approved.refresh_from_db()
+        from loans.zumrails import funding_configuration_ready
+        self.assertIn('Government ID must be uploaded before funding.', funding_configuration_ready(approved)['blockers'])
+        active.refresh_from_db()
+        self.assertEqual(active.status, 'active')
+
     def test_manager_can_save_global_lending_settings(self):
         self.client.force_authenticate(self.admin)
         response = self.client.patch(

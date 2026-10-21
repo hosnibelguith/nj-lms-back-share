@@ -916,7 +916,7 @@ class CustomerPortalDashboardView(CustomerPortalBaseView):
                 portal_state = 'contract_required'
                 next_step = 'contract'
                 next_url = '/customer/contracts'
-            elif not has_government_id:
+            elif loan.government_id_required and not has_government_id:
                 portal_state = 'id_required'
                 next_step = 'government_id'
                 next_url = '/customer/loans'
@@ -930,7 +930,7 @@ class CustomerPortalDashboardView(CustomerPortalBaseView):
                 portal_state = 'contract_required'
                 next_step = 'contract'
                 next_url = '/customer/contracts'
-            elif not has_government_id:
+            elif loan.government_id_required and not has_government_id:
                 portal_state = 'id_required'
                 next_step = 'government_id'
                 next_url = '/customer/loans'
@@ -942,6 +942,7 @@ class CustomerPortalDashboardView(CustomerPortalBaseView):
         payload = {
             'customer': CustomerPortalMeSerializer(customer).data,
             'current_application': current_application,
+            'government_id_required': LoanService._lender_for_customer(customer).require_government_id,
             'portal_state': portal_state,
             'next_step': next_step,
             'next_url': next_url,
