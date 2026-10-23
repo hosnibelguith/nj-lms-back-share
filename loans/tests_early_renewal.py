@@ -237,7 +237,17 @@ class EarlyRenewalTests(APITestCase):
         self.assertEqual(existing.id, self.loan.id)
 
     def test_funding_sends_net_and_closes_old_loan(self):
+        self._check_funding_sends_net_and_closes_old_loan()
+
+    def test_funding_allowed_while_previous_collection_is_processing(self):
+        self._check_funding_sends_net_and_closes_old_loan(processing=True)
+
+    def _check_funding_sends_net_and_closes_old_loan(self, processing=False):
         new_loan = LoanService.start_early_renewal(self.customer, user=self.staff)
+        if processing:
+            pending = self.loan.payments.order_by("scheduled_date").first()
+            pending.status = "pending"
+            pending.save(update_fields=["status"])
         new_loan.status = "pending_funding"
         new_loan.contract_signed_at = timezone.now()
         new_loan.save(update_fields=["status", "contract_signed_at", "updated_at"])
@@ -256,6 +266,10 @@ class EarlyRenewalTests(APITestCase):
         self.assertEqual(self.loan.status, "paid_off")
         self.assertEqual(self.loan.balance, Decimal("0.00"))
         self.assertFalse(self.loan.payments.filter(status="scheduled").exists())
+        if processing:
+            pending.refresh_from_db()
+            self.assertEqual(pending.status, "pending")
+            self.assertEqual(pending.amount, Decimal("50.00"))
         self.assertTrue(
             self.loan.payments.filter(
                 type="manual",
@@ -272,6 +286,13 @@ class EarlyRenewalTests(APITestCase):
 
     @patch("loans.zumrails.ZumRailsService.initiate_transaction", return_value="zum-renew-1")
     def test_processor_funding_uses_net_disbursement(self, _mock_send):
+        self._check_processor_funding_uses_net_disbursement()
+
+    @patch("loans.zumrails.ZumRailsService.initiate_transaction", return_value="zum-renew-pending")
+    def test_processor_funding_allowed_while_previous_collection_is_processing(self, _mock_send):
+        self._check_processor_funding_uses_net_disbursement(processing=True)
+
+    def _check_processor_funding_uses_net_disbursement(self, processing=False):
         from banking.models import BankAccount, BankConnection
 
         connection = BankConnection.objects.create(
@@ -291,6 +312,10 @@ class EarlyRenewalTests(APITestCase):
             is_primary=True,
         )
         new_loan = LoanService.start_early_renewal(self.customer, user=self.staff)
+        if processing:
+            pending = self.loan.payments.order_by("scheduled_date").first()
+            pending.status = "pending"
+            pending.save(update_fields=["status"])
         new_loan.status = "pending_funding"
         new_loan.contract_signed_at = timezone.now()
         new_loan.bank_account = account
@@ -313,6 +338,11 @@ class EarlyRenewalTests(APITestCase):
         self.assertEqual(funding.amount, Decimal("400.00"))
         self.assertEqual(new_loan.status, "active")
         self.assertEqual(self.loan.status, "paid_off")
+
+        if processing:
+            pending.refresh_from_db()
+            self.assertEqual(pending.status, "pending")
+            self.assertEqual(pending.amount, Decimal("50.00"))
 
     def test_webhook_completed_does_not_double_payoff(self):
         new_loan = LoanService.start_early_renewal(self.customer, user=self.staff)

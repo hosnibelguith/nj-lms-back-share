@@ -617,10 +617,8 @@ class LoanService:
         previous = getattr(loan, 'previous_loan', None)
         if previous is None:
             return
-        if previous.payments.filter(status='pending').exists():
-            raise ValueError(
-                'Cannot fund this renewal while a collection is processing on the previous loan.'
-            )
+        # Temporary Mohawk policy: processing collections on the previous loan
+        # do not block funding an existing renewal. Keep net-amount validation.
         LoanService.disbursement_amount(loan)
 
     @staticmethod
