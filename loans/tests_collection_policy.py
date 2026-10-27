@@ -80,8 +80,8 @@ class CollectionPolicyTests(APITestCase):
         self.assertEqual(classify_failure_reason("EftFailedInsufficientFunds"), "nsf")
         self.assertEqual(classify_failure_reason("Non-sufficient funds"), "nsf")
         self.assertEqual(classify_failure_reason("EftFailedAccountClosed"), "account_closed")
-        self.assertEqual(classify_failure_reason("EftFailedNoDebitAllowed"), "account_closed")
-        self.assertEqual(classify_failure_reason("EftFailedFrozenAccount"), "account_closed")
+        self.assertEqual(classify_failure_reason("EftFailedNoDebitAllowed"), "other")
+        self.assertEqual(classify_failure_reason("EftFailedFrozenAccount"), "other")
 
     def test_stop_history_names_the_returned_collections(self):
         self._failed_collection("EftFailedInsufficientFunds")
@@ -175,23 +175,24 @@ class CollectionPolicyTests(APITestCase):
         self.assertEqual(self.loan.status, "stopped")
         self.assertEqual(upcoming.status, "unscheduled")
 
-    def test_no_debit_allowed_stops_and_unschedules_immediately(self):
-        save_settings(mode=AUTO_STOP_MODE_AFTER_MISSED, missed_count=3)
+    def test_manual_mode_keeps_non_closed_failures_collecting(self):
+        save_settings(mode=AUTO_STOP_MODE_MANUAL, missed_count=3)
         upcoming = Payment.objects.create(
-            loan=self.loan,
-            amount=Decimal("147.18"),
-            status="scheduled",
+            loan=self.loan, amount=Decimal("147.18"), status="scheduled",
             scheduled_date=timezone.localdate() + timedelta(days=14),
         )
-        collection = self._failed_collection("EftFailedNoDebitAllowed")
-        LoanService.apply_collection_failure_fee(
-            collection,
-            reason="EftFailedNoDebitAllowed",
-        )
-        self.loan.refresh_from_db()
-        upcoming.refresh_from_db()
-        self.assertEqual(self.loan.status, "stopped")
-        self.assertEqual(upcoming.status, "unscheduled")
+        for reason in ("EftFailedNoDebitAllowed", "EftFailedFrozenAccount",
+                       "EftFailedCannotLocateAccount", "EftFailedInsufficientFunds",
+                       "EftFailedInsufficientFunds", "EftFailedInsufficientFunds"):
+            with self.subTest(reason=reason):
+                collection = self._failed_collection(reason)
+                LoanService.apply_collection_failure_fee(collection, reason=reason)
+                self.loan.refresh_from_db()
+                upcoming.refresh_from_db()
+                self.assertEqual(self.loan.status, "defaulted")
+                self.assertEqual(upcoming.status, "scheduled")
+                self.assertFalse(should_auto_stop_loan(self.loan, reason))
+                self.assertFalse(should_auto_stop_loan(self.loan, ""))
 
     def test_manual_mode_leaves_stop_payment_in_collections(self):
         save_settings(mode=AUTO_STOP_MODE_MANUAL, missed_count=1)

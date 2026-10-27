@@ -1,6 +1,6 @@
 """Owner-controlled collection stop policy and problematic-account flags.
 
-Closed/unusable bank accounts stop Zum collections immediately (Stopped +
+Closed bank accounts stop Zum collections immediately (Stopped +
 Unscheduled). One or two NSF/other misses move the loan to In Collections
 (defaulted) and keep sending. After N missed collections (default 3), the
 loan is Stopped until staff reactivate with a new agreement.
@@ -51,9 +51,6 @@ def classify_failure_reason(reason: str | None) -> str:
     if (
         'accountclosed' in compact
         or 'closedaccount' in compact
-        or 'nodebitallowed' in compact
-        or 'frozenaccount' in compact
-        or 'cannotlocateaccount' in compact
     ):
         return 'account_closed'
     if 'stoppayment' in compact or 'stop pay' in text:
