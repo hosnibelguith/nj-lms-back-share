@@ -2,9 +2,11 @@
 
 Closed bank accounts stop Zum collections immediately (Stopped +
 Unscheduled). One or two NSF/other misses move the loan to In Collections
-(defaulted) and keep sending. After N missed collections (default 3), the
+(defaulted) and keep sending. After N consecutive failed collections (default 3), the
 loan is Stopped until staff reactivate with a new agreement.
 """
+COLLECTION_CONSECUTIVE_FAILURES_FROM_KEY = 'COLLECTION_CONSECUTIVE_FAILURES_FROM'
+
 COLLECTION_AUTO_STOP_MODE_KEY = 'COLLECTION_AUTO_STOP_MODE'
 COLLECTION_AUTO_STOP_MISSED_COUNT_KEY = 'COLLECTION_AUTO_STOP_MISSED_COUNT'
 AUTO_STOP_MODE_MANUAL = 'manual'
@@ -68,6 +70,58 @@ def is_account_closed_reason(reason: str | None) -> bool:
     return classify_failure_reason(reason) == 'account_closed'
 
 
+def arrangement_cutoff(loan):
+    dates = [value for value in (loan.collections_recovered_at,
+             getattr(loan, 'collections_arrangement_started_at', None)) if value]
+    return max(dates) if dates else None
+
+
+def is_fee_only_collection(collection):
+    from .services import LoanService
+    return bool(collection.payment_id and LoanService.is_non_installment_fee_payment(collection.payment))
+
+
+def consecutive_failure_count(loan):
+    """Count the terminal failure streak in attempt order within this agreement.
+
+    Unsettled attempts interrupt proof of a consecutive streak; fee-only
+    collections and cancellations are not installment repayments.
+    """
+    from django.utils.dateparse import parse_datetime
+    from django.utils import timezone
+    from .services import LoanService
+    cutoff = arrangement_cutoff(loan)
+    raw = _setting_value(COLLECTION_CONSECUTIVE_FAILURES_FROM_KEY, '')
+    activation = parse_datetime(raw) if raw else None
+    if activation and timezone.is_naive(activation):
+        activation = timezone.make_aware(activation)
+    if activation and (not cutoff or activation > cutoff):
+        cutoff = activation
+    events = []
+    attempts = loan.collection_payments.select_related('payment').all()
+    for attempt in attempts:
+        if cutoff and attempt.initiated_at <= cutoff:
+            continue
+        if attempt.status == 'cancelled' or is_fee_only_collection(attempt):
+            continue
+        events.append((attempt.initiated_at, str(attempt.pk), attempt.status))
+    # A successful manual/Interac repayment also interrupts a failure streak.
+    for payment in loan.payments.filter(status='completed', type__in=('manual', 'etransfer')):
+        if not payment.processed_at or (cutoff and payment.processed_at <= cutoff):
+            continue
+        if LoanService.is_non_installment_fee_payment(payment):
+            continue
+        if payment.collection_attempts.exists():
+            continue
+        events.append((payment.processed_at, str(payment.pk), 'completed'))
+    count = 0
+    for _, _, status in sorted(events, reverse=True):
+        if status not in ('failed', 'returned', 'rejected'):
+            break
+        count += 1
+    return count
+
+
 def loan_failure_counts(loan, *, since_recovery=False) -> dict:
     counts = {
         'nsf': 0,
@@ -76,13 +130,16 @@ def loan_failure_counts(loan, *, since_recovery=False) -> dict:
         'other': 0,
         'total': 0,
     }
-    collections = loan.collection_payments.filter(status__in=['failed', 'returned', 'rejected'])
-    if since_recovery and loan.collections_recovered_at:
+    collections = loan.collection_payments.filter(status__in=['failed', 'returned', 'rejected']).select_related('payment')
+    cutoff = arrangement_cutoff(loan)
+    if since_recovery and cutoff:
         # A delayed return belongs to the agreement under which it was sent.
         collections = collections.filter(
-            initiated_at__gt=loan.collections_recovered_at,
+            initiated_at__gt=cutoff,
         )
     for collection in collections:
+        if is_fee_only_collection(collection):
+            continue
         kind = classify_failure_reason(collection.failure_reason)
         counts[kind] += 1
         counts['total'] += 1
@@ -114,16 +171,13 @@ def is_problematic_counts(counts: dict) -> bool:
 def stop_history_reason(loan, reason: str | None = None) -> str:
     """Reason recorded when collections are stopped without a single return code."""
     counts = loan_failure_counts(loan, since_recovery=True)
-    labels = problematic_reasons(counts)
-    if not labels and counts.get('total'):
-        labels.append(f"{counts['total']} returned collections")
-    if labels:
-        return 'Collections stopped: ' + ', '.join(labels)
-    return 'Auto-stopped after missed collections'
+    if counts.get('account_closed'):
+        return 'Collections stopped: account closed'
+    return f'Collections stopped: {consecutive_failure_count(loan)} consecutive failed collections'
 
 
 def should_stop_collections(loan, reason: str | None) -> bool:
-    """True when Zum collections must stop (closed account, or N missed)."""
+    """Stop for a closed account or N consecutive failures in this arrangement."""
     if is_account_closed_reason(reason):
         return True
     counts = loan_failure_counts(loan, since_recovery=True)
@@ -131,7 +185,7 @@ def should_stop_collections(loan, reason: str | None) -> bool:
         return True
     if auto_stop_mode() != AUTO_STOP_MODE_AFTER_MISSED:
         return False
-    return counts['total'] >= auto_stop_missed_count()
+    return consecutive_failure_count(loan) >= auto_stop_missed_count()
 
 
 def should_enter_collections(loan, reason: str | None) -> bool:
@@ -140,7 +194,7 @@ def should_enter_collections(loan, reason: str | None) -> bool:
         return False
     if should_stop_collections(loan, reason):
         return False
-    return loan_failure_counts(loan, since_recovery=True)['total'] >= 1
+    return consecutive_failure_count(loan) >= 1
 
 
 def should_auto_stop_loan(loan, reason: str | None) -> bool:
@@ -156,7 +210,7 @@ def should_convert_defaulted_to_stopped(loan) -> bool:
     if counts.get('total', 0) == 0:
         return True
     if auto_stop_mode() == AUTO_STOP_MODE_AFTER_MISSED:
-        return counts['total'] >= auto_stop_missed_count()
+        return consecutive_failure_count(loan) >= auto_stop_missed_count()
     return False
 
 
@@ -199,7 +253,7 @@ def save_settings(*, mode: str, missed_count: int | None = None) -> dict:
         key=COLLECTION_AUTO_STOP_MODE_KEY,
         defaults={
             'value': normalized,
-            'description': 'manual = staff stop loans; after_missed = auto-stop after N returned collections',
+            'description': 'manual = staff stop loans; after_missed = auto-stop after N consecutive failed collections',
         },
     )
     if missed_count is not None:
@@ -208,7 +262,7 @@ def save_settings(*, mode: str, missed_count: int | None = None) -> dict:
             key=COLLECTION_AUTO_STOP_MISSED_COUNT_KEY,
             defaults={
                 'value': str(count),
-                'description': 'Auto-stop a loan after this many returned collections (when mode is after_missed)',
+                'description': 'Auto-stop a loan after this many consecutive failed collections (when mode is after_missed)',
             },
         )
     return settings_payload()

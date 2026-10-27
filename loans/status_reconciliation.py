@@ -20,7 +20,8 @@ def loan_plan(loan):
         return changes
     collections = list(loan.collection_payments.select_related('payment').all())
     failures = [c for c in collections if c.status in FAILURES and not fee_only(c.payment)]
-    boundary = getattr(loan, 'collections_recovered_at', None)
+    from loans.collection_policy import arrangement_cutoff
+    boundary = arrangement_cutoff(loan)
     failures = [c for c in failures if not boundary or c.initiated_at > boundary]
     latest_failure = max((c.returned_at or c.initiated_at for c in failures), default=None)
     receipts = []
@@ -44,8 +45,8 @@ def loan_plan(loan):
         moment, _, p, label = receipts[-1]
         changes.update(status='active', is_active=True, collections_recovered_at=moment, collections_recovery_payment_id=p.pk)
     elif failures and getattr(loan, 'collection_mode', 'eft') == 'eft':
-        from loans.collection_policy import auto_stop_mode, auto_stop_missed_count, is_account_closed_reason
-        stopped = any(is_account_closed_reason(c.failure_reason) for c in failures) or (auto_stop_mode() == 'after_missed' and len(failures) >= auto_stop_missed_count())
+        from loans.collection_policy import should_stop_collections
+        stopped = should_stop_collections(loan, '')
         changes.update(status='stopped' if stopped else 'defaulted', is_active=False)
     if changes.get('status', loan.status) == 'active':
         labels = [r for r in receipts if r[3]]

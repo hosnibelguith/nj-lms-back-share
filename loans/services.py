@@ -3062,6 +3062,10 @@ class LoanService:
             notes=detail,
         )
 
+        if user is not None and loan.funded_at and loan.status in ('active', 'defaulted'):
+            loan.collections_arrangement_started_at = timezone.now()
+            loan.save(update_fields=['collections_arrangement_started_at', 'updated_at'])
+
         from activity.services import actor_label, log_staff_action
 
         actor = actor_label(user)
@@ -4979,13 +4983,11 @@ class LoanService:
         loan.balance = LoanService.money((loan.balance or Decimal('0.00')) + total_delta)
         loan.save(update_fields=['fee', 'total_amount', 'balance', 'updated_at'])
 
-        from .collection_policy import should_enter_collections, should_stop_collections
+        from .collection_policy import arrangement_cutoff, should_enter_collections, should_stop_collections
 
         failure_reason = reason or collection.failure_reason
-        historical_attempt = (
-            loan.collections_recovered_at is not None
-            and collection.initiated_at <= loan.collections_recovered_at
-        )
+        cutoff = arrangement_cutoff(loan)
+        historical_attempt = cutoff is not None and collection.initiated_at <= cutoff
         if historical_attempt:
             # Keep the returned funds/fees, but do not undo a later agreement.
             return fee_payment

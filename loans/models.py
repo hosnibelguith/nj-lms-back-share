@@ -185,6 +185,7 @@ class Loan(models.Model):
     total_amount = models.DecimalField(max_digits=10, decimal_places=2, help_text="Principal + Fee")
     balance = models.DecimalField(max_digits=10, decimal_places=2, help_text="Remaining balance")
     collections_recovered_at = models.DateTimeField(null=True, blank=True)
+    collections_arrangement_started_at = models.DateTimeField(null=True, blank=True)
     pricing_brokerage_percent = models.DecimalField(
         max_digits=6,
         decimal_places=2,
@@ -227,6 +228,7 @@ class Loan(models.Model):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     collection_mode = models.CharField(max_length=10, choices=[('eft', 'EFT'), ('interac', 'Interac')], default='eft')
     collections_recovered_at = models.DateTimeField(null=True, blank=True)
+    collections_arrangement_started_at = models.DateTimeField(null=True, blank=True)
     collections_recovery_payment = models.ForeignKey(
         'Payment', null=True, blank=True, on_delete=models.SET_NULL,
         related_name='+',
@@ -614,6 +616,7 @@ class Loan(models.Model):
         if previous_status == 'stopped':
             self.active_status_payment = None
             self.collections_recovered_at = timezone.now()
+            self.collections_arrangement_started_at = self.collections_recovered_at
             self.collections_recovery_payment = None
         self.status = 'active'
         self.is_active = True

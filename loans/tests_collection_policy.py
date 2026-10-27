@@ -87,7 +87,7 @@ class CollectionPolicyTests(APITestCase):
         self._failed_collection("EftFailedInsufficientFunds")
         self._failed_collection("EftFailedInsufficientFunds")
         self._failed_collection("EftFailedInsufficientFunds")
-        self.assertEqual(stop_history_reason(self.loan), "Collections stopped: 3 NSF")
+        self.assertEqual(stop_history_reason(self.loan), "Collections stopped: 3 consecutive failed collections")
 
     def test_account_closed_always_auto_stops(self):
         save_settings(mode=AUTO_STOP_MODE_MANUAL, missed_count=5)

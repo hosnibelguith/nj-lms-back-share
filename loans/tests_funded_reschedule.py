@@ -5,7 +5,7 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from accounts.models import Customer, Lender, User
-from loans.models import Loan, Payment
+from loans.models import Loan, Payment, CollectionPayment
 
 
 class FundedLoanRescheduleTests(APITestCase):
@@ -50,6 +50,10 @@ class FundedLoanRescheduleTests(APITestCase):
         self.client.force_authenticate(self.user)
 
     def test_funded_schedule_uses_reconciled_balance_when_receipts_exceed_cash_principal(self):
+        from loans.collection_policy import consecutive_failure_count
+        for _ in range(3):
+            CollectionPayment.objects.create(loan=self.loan, amount=50, status='failed', failure_reason='NSF')
+        self.assertEqual(consecutive_failure_count(self.loan), 3)
         response = self.client.patch(
             f'/api/loans/{self.loan.id}/adjust-schedule/',
             {
@@ -65,6 +69,8 @@ class FundedLoanRescheduleTests(APITestCase):
         self.assertGreater(len(scheduled), 0)
         self.assertTrue(all(row.amount <= Decimal('50.00') for row in scheduled))
         self.assertEqual(sum((row.amount for row in scheduled), Decimal('0.00')), self.loan.balance)
+        self.assertIsNotNone(self.loan.collections_arrangement_started_at)
+        self.assertEqual(consecutive_failure_count(self.loan), 0)
         received = self.loan.payments.filter(status='completed').count()
         self.assertEqual(received, 6)
         self.assertGreater(self.loan.balance, Decimal('0.00'))

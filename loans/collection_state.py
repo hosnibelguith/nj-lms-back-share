@@ -53,9 +53,10 @@ def interac_arrangement(loan, user):
     loan.status = 'active'
     loan.is_active = True
     loan.collections_recovered_at = timezone.now()
+    loan.collections_arrangement_started_at = loan.collections_recovered_at
     loan.collections_recovery_payment = None
     loan._activity_actor = user
-    loan.save(update_fields=['collection_mode', 'status', 'is_active', 'collections_recovered_at',
+    loan.save(update_fields=['collection_mode', 'status', 'is_active', 'collections_recovered_at', 'collections_arrangement_started_at',
                              'collections_recovery_payment', 'active_status_payment', 'updated_at'])
     loan.unschedule_remaining_payments()
     from .services import LoanService
@@ -80,6 +81,7 @@ def resume_eft(loan, user, **schedule):
     loan.collection_mode = 'eft'
     loan.active_status_payment = None
     loan.collections_recovered_at = timezone.now()
+    loan.collections_arrangement_started_at = loan.collections_recovered_at
     loan.collections_recovery_payment = None
     loan.reactivate(user=user, notes='Interac arrangement ended; staff confirmed Resume EFT.')
     LoanService.adjust_payment_schedule(
