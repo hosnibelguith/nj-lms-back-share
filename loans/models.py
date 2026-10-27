@@ -241,17 +241,13 @@ class Loan(models.Model):
 
     @staticmethod
     def active_status_filter(mode):
-        interac = models.Q(collection_mode='interac') | models.Q(
-            active_status_payment__type='etransfer', active_status_payment__status='completed',
-        )
+        # Repayment evidence does not activate an Interac collection arrangement.
+        interac = models.Q(collection_mode='interac')
         return models.Q(status='active') & (interac if mode == 'interac' else ~interac)
 
     def get_status_display(self):
         if self.status == 'active':
-            receipt = self.active_status_payment
-            interac = self.collection_mode == 'interac' or (
-                receipt is not None and receipt.type == 'etransfer' and receipt.status == 'completed'
-            )
+            interac = self.collection_mode == 'interac'
             return 'InteracActive' if interac else 'EftActive'
         return dict(self.STATUS_CHOICES).get(self.status, self.status)
 

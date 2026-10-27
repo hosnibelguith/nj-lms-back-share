@@ -49,10 +49,10 @@ class ActiveReceiptStatusTests(APITestCase):
             self.assertEqual(self.loan.status, 'defaulted' if number < 3 else 'stopped')
             self.assertEqual(should_stop_collections(self.loan, ''), number == 3)
 
-    def test_interac_recovers_to_interac_active_without_changing_eft_agreement(self):
+    def test_interac_receipt_recovers_to_eft_active_without_changing_agreement(self):
         payment = self.interac()
         self.assertEqual(self.loan.status, 'active')
-        self.assertEqual(self.loan.get_status_display(), 'InteracActive')
+        self.assertEqual(self.loan.get_status_display(), 'EftActive')
         self.assertEqual(self.loan.collection_mode, 'eft')
         self.assertEqual(self.loan.active_status_payment_id, payment.pk)
         self.assertEqual(self.loan.balance, Decimal('750'))
@@ -61,7 +61,7 @@ class ActiveReceiptStatusTests(APITestCase):
         self.assertEqual(self.next.scheduled_date, timezone.localdate() + timedelta(days=7))
         check_defaulted_loans()
         self.loan.refresh_from_db()
-        self.assertEqual(self.loan.get_status_display(), 'InteracActive')
+        self.assertEqual(self.loan.get_status_display(), 'EftActive')
         self.customer.refresh_from_db()
         self.assertEqual(self.customer.status, 'active')
 
@@ -75,12 +75,12 @@ class ActiveReceiptStatusTests(APITestCase):
         self.assertEqual(self.loan.collection_mode, 'eft')
         self.assertEqual(self.loan.balance, Decimal('650'))
 
-    def test_interac_on_already_active_eft_loan_changes_label(self):
+    def test_interac_on_active_eft_loan_preserves_eft_label(self):
         self.loan.status = 'active'
         self.loan.is_active = True
         self.loan.save(update_fields=['status', 'is_active'])
         self.interac()
-        self.assertEqual(self.loan.get_status_display(), 'InteracActive')
+        self.assertEqual(self.loan.get_status_display(), 'EftActive')
         self.assertEqual(self.loan.collection_mode, 'eft')
 
     def test_one_time_interac_does_not_block_automatic_eft(self):
@@ -93,17 +93,17 @@ class ActiveReceiptStatusTests(APITestCase):
             self.assertEqual(initiate.call_count, 1)
             self.assertEqual(initiate.call_args.kwargs['payment'].pk, self.next.pk)
 
-    def test_filters_and_counts_follow_display_status_not_collection_mode(self):
+    def test_filters_and_counts_follow_explicit_collection_mode(self):
         self.interac()
-        for status, count in [('eft_active', 0), ('interac_active', 1), ('active', 1), ('defaulted', 0)]:
+        for status, count in [('eft_active', 1), ('interac_active', 0), ('active', 1), ('defaulted', 0)]:
             response = self.client.get('/api/loans/', {'status': status})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.data['count'], count)
             if count:
-                self.assertEqual(response.data['results'][0]['status_display'], 'InteracActive')
+                self.assertEqual(response.data['results'][0]['status_display'], 'EftActive')
         summary = self.client.get('/api/loans/status-summary/').data
-        self.assertEqual(summary['interac_active'], 1)
-        self.assertEqual(summary['eft_active'], 0)
+        self.assertEqual(summary['interac_active'], 0)
+        self.assertEqual(summary['eft_active'], 1)
 
     def test_reverting_recovery_returns_to_collections(self):
         receipt = self.interac()
@@ -185,6 +185,6 @@ class ActiveReceiptStatusTests(APITestCase):
         migrate(apps, SimpleNamespace(connection=SimpleNamespace(alias='default')))
         self.loan.refresh_from_db()
         self.assertEqual(self.loan.active_status_payment_id, receipt.pk)
-        self.assertEqual(self.loan.get_status_display(), 'InteracActive')
+        self.assertEqual(self.loan.get_status_display(), 'EftActive')
         self.assertEqual(self.loan.collection_mode, 'eft')
         self.assertEqual(self.loan.balance, Decimal('750'))
