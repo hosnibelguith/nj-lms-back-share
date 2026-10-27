@@ -12,6 +12,7 @@ from loans.collection_policy import (
     is_problematic_counts,
     save_settings,
     should_auto_stop_loan,
+    stop_history_reason,
 )
 from loans.models import CollectionPayment, Loan, Payment
 from loans.services import LoanService
@@ -81,6 +82,12 @@ class CollectionPolicyTests(APITestCase):
         self.assertEqual(classify_failure_reason("EftFailedAccountClosed"), "account_closed")
         self.assertEqual(classify_failure_reason("EftFailedNoDebitAllowed"), "account_closed")
         self.assertEqual(classify_failure_reason("EftFailedFrozenAccount"), "account_closed")
+
+    def test_stop_history_names_the_returned_collections(self):
+        self._failed_collection("EftFailedInsufficientFunds")
+        self._failed_collection("EftFailedInsufficientFunds")
+        self._failed_collection("EftFailedInsufficientFunds")
+        self.assertEqual(stop_history_reason(self.loan), "Collections stopped: 3 NSF")
 
     def test_account_closed_always_auto_stops(self):
         save_settings(mode=AUTO_STOP_MODE_MANUAL, missed_count=5)

@@ -5,6 +5,8 @@ Called by views and celery tasks.
 """
 import logging
 import re
+import threading
+from collections import Counter
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import timedelta
 from django.db import models, transaction
@@ -15,6 +17,9 @@ from . import business_calendar
 from .models import CollectionPayment, FundedPayment, Loan, LoanFormula, Payment
 
 logger = logging.getLogger(__name__)
+
+
+_true_up_state = threading.local()
 
 
 class LoanService:
@@ -80,7 +85,48 @@ class LoanService:
                 if lender.interest_percent is not None
                 else default_interest
             ),
+            'payment_application_order': LoanService.payment_application_order_for_lender(lender),
+            'applications_ibv_policy': lender.applications_ibv_policy,
+            'renewal_ibv_policy': lender.renewal_ibv_policy,
+            'renewals_enabled': bool(getattr(lender, 'renewals_enabled', True)),
+            'renewal_max_remaining_payments': int(
+                getattr(lender, 'renewal_max_remaining_payments', 1) or 1
+            ),
+            'renewal_min_repayment_percent': LoanService.money(
+                getattr(lender, 'renewal_min_repayment_percent', None) or Decimal('1.00')
+            ),
+            'renewal_percentage_basis': 'cash_principal',
+            'renewal_stop_payment_policy': (
+                lender.renewal_stop_payment_policy
+                if getattr(lender, 'renewal_stop_payment_policy', None) in ('allow', 'block')
+                else 'block'
+            ),
+            'renewal_history_scope': (
+                lender.renewal_history_scope
+                if getattr(lender, 'renewal_history_scope', None) in ('current_loan', 'all_loans')
+                else 'current_loan'
+            ),
+            'renewal_processing_policy': (
+                lender.renewal_processing_policy
+                if getattr(lender, 'renewal_processing_policy', None) in ('allow', 'block')
+                else 'block'
+            ),
+            'renewal_min_completed_payments': 1,
         }
+
+    @staticmethod
+    def payment_application_order_for_lender(lender: Lender | None = None) -> str:
+        order = getattr(lender, 'payment_application_order', None) or 'fees_interest_first'
+        if order not in ('fees_interest_first', 'principal_first'):
+            return 'fees_interest_first'
+        return order
+
+    @staticmethod
+    def payment_application_order(loan: Loan | None = None) -> str:
+        lender = LoanService._lender_for_customer(
+            getattr(loan, 'customer', None) if loan is not None else None
+        )
+        return LoanService.payment_application_order_for_lender(lender)
 
     @staticmethod
     def collection_failure_fee_amount(loan: Loan | None = None) -> Decimal:
@@ -167,13 +213,20 @@ class LoanService:
         start_date,
         num_payments: int,
         frequency_days: int,
+        interest_base: Decimal = None,
     ) -> Decimal:
         """
         Interest is annualized and calculated by days outstanding.
-        Simple MVP estimate:
+
+        interest_base (flat-interest loans): every day of the term earns
+        interest_base * annual_daily_rate, however much has been repaid.
+        Otherwise (legacy estimate):
         interest for each period = remaining_balance * annual_daily_rate * days
         """
         daily_rate = annual_rate_percent / Decimal('100') / Decimal('365')
+        if interest_base is not None:
+            days = Decimal(num_payments) * Decimal(frequency_days)
+            return LoanService.money(principal_balance + interest_base * daily_rate * days)
 
         remaining = principal_balance
         total_interest = Decimal('0.00')
@@ -188,17 +241,261 @@ class LoanService:
         return LoanService.money(principal_balance + total_interest)
 
     @staticmethod
-    def get_interest_breakdown(loan: Loan, as_of_date=None, *, include_timeline: bool = True) -> dict:
-        """
-        Decompose a loan's already-priced fee into brokerage + day-by-day
-        interest so staff can explain early-payoff savings or late-payoff
-        additions. This reads the values already stored on the loan/formula
-        and does NOT re-price the loan.
+    def daily_payoff_breakdown(
+        loan: Loan,
+        as_of_date=None,
+        *,
+        check_stored_balance=True,
+        include_timeline=False,
+    ) -> dict:
+        from .daily_interest import Event, calculate
 
-        planned interest = fee - brokerage fee
-        planned duration = number_of_payments * frequency_days
-        daily interest   = planned interest / planned duration
-        actual interest  = daily interest * days the loan actually existed
+        as_of = as_of_date or timezone.localdate()
+        if not loan.funded_at:
+            return {}
+        funded_date = timezone.localtime(loan.funded_at).date()
+        formula = loan.formula
+        rate = loan.pricing_interest_percent
+        if rate is None:
+            rate = getattr(formula, 'repayment_percent', Decimal('0.00'))
+        brokerage_rate = loan.pricing_brokerage_percent
+        if brokerage_rate is None:
+            brokerage_rate = getattr(formula, 'brokerage_percent', Decimal('0.00'))
+        brokerage = LoanService.money(loan.principal * brokerage_rate / Decimal('100'))
+        events = []
+        warnings = []
+        if as_of < funded_date:
+            warnings.append('Quote date precedes funding.')
+        if loan.pricing_interest_percent is None and formula is None:
+            warnings.append('Historical annual interest rate is unavailable.')
+        payments = list(loan.payments.all())
+        received_total = sum((payment.amount for payment in payments
+                              if payment.status == 'completed' and not LoanService.is_deferral_fee_payment(payment)), Decimal('0.00'))
+        if check_stored_balance and LoanService.money(loan.total_amount - received_total) != LoanService.money(loan.balance):
+            warnings.append('Stored balance does not reconcile with recorded payments and credits.')
+        collections = list(loan.collection_payments.all())
+        by_id = {str(item.id): item for item in collections}
+        represented = set()
+        charges = list(loan.charges.all())
+        charged_collections = {str(charge.collection_id) for charge in charges if charge.collection_id}
+        fee_payment_ids = {p.id for p in payments if LoanService.is_deferral_fee_payment(p)}
+        for item in collections:
+            if item.payment_id in fee_payment_ids:
+                continue
+            if not item.settled_at:
+                continue
+            key = f'collection:{item.id}'
+            receipt_on = timezone.localtime(item.settled_at).date()
+            events.append(Event(receipt_on, key, 'receipt', item.amount,
+                                application_order=item.payment_application_order or 'fees_interest_first',
+                                sequence=item.settled_at.isoformat()))
+            represented.add(item.payment_id)
+            if item.status in ('failed', 'returned', 'rejected'):
+                if item.returned_at:
+                    returned_on = timezone.localtime(item.returned_at).date()
+                    # A return cannot predate the receipt it undoes.
+                    if returned_on < receipt_on:
+                        returned_on = receipt_on
+                    events.append(Event(returned_on, f'return:{item.id}', 'reversal', item.amount, key,
+                                        sequence=item.returned_at.isoformat()))
+                else:
+                    warnings.append(f'Returned collection {item.id} has no return timestamp.')
+        for payment in payments:
+            if LoanService.is_deferral_fee_payment(payment):
+                continue
+            if (payment.status != 'cancelled'
+                    and LoanService.collection_failure_nsf_fee_amount(payment) > 0
+                    and not LoanService._collection_failure_ids_from_payment(payment)):
+                warnings.append(f'NSF fee on payment {payment.id} has no collection link.')
+            if payment.status != 'completed' or payment.id in represented:
+                continue
+            if payment.type in ('manual', 'etransfer', 'rebate'):
+                effective_date = payment.original_date or payment.scheduled_date
+            elif payment.processed_at:
+                effective_date = timezone.localtime(payment.processed_at).date()
+            else:
+                effective_date = payment.scheduled_date
+                warnings.append(f'Payment {payment.id} has no settlement timestamp.')
+            events.append(Event(effective_date, f'payment:{payment.id}', 'receipt', payment.amount,
+                                application_order=payment.payment_application_order or 'fees_interest_first',
+                                sequence=(payment.processed_at or payment.created_at).isoformat()))
+        for charge in LoanService.recorded_collection_failure_charges(loan):
+            if charge['collection_id'] in charged_collections:
+                continue
+            collection = by_id.get(charge['collection_id'])
+            if collection is None or collection.returned_at is None:
+                warnings.append(f"NSF charge {charge['collection_id']} has no failure timestamp.")
+                continue
+            events.append(Event(timezone.localtime(collection.returned_at).date(),
+                                f"fee:{charge['collection_id']}", 'fee', charge['nsf_fee'],
+                                sequence=collection.returned_at.isoformat()))
+        for charge in charges:
+            if charge.payment_id in fee_payment_ids:
+                continue
+            charged_at = charge.collection.returned_at if charge.collection_id else charge.created_at
+            events.append(Event(charge.effective_date, charge.source_key, 'fee', charge.amount,
+                                sequence=charged_at.isoformat() if charged_at else ''))
+        if any(event.date < funded_date for event in events):
+            warnings.append('Financial events predate the recorded funding date.')
+        if warnings:
+            return {'daily_payoff_available': False, 'calculation_warnings': warnings}
+        interest_base = (
+            LoanService.money(loan.principal + brokerage)
+            if LoanService.uses_initial_balance_interest(loan) else None
+        )
+        result = calculate(
+            principal=loan.principal, brokerage=brokerage, annual_rate=rate,
+            funded_date=funded_date, as_of=as_of, events=events,
+            application_order=LoanService.payment_application_order(loan),
+            interest_base=interest_base,
+            include_timeline=include_timeline,
+        )
+        # Fee receipts are visible in history but never enter the loan calculator.
+        fee_events = []
+        represented_fees = set()
+        for item in collections:
+            if item.payment_id not in fee_payment_ids or not item.settled_at:
+                continue
+            if item.status not in ('failed', 'returned', 'rejected'):
+                represented_fees.add(item.payment_id)
+            key = f'collection:{item.id}'
+            fee_events.append(Event(timezone.localtime(item.settled_at).date(), key, 'receipt', item.amount,
+                                    sequence=item.settled_at.isoformat()))
+            if item.status in ('failed', 'returned', 'rejected') and item.returned_at:
+                fee_events.append(Event(max(timezone.localtime(item.returned_at).date(), timezone.localtime(item.settled_at).date()),
+                                        f'return:{item.id}', 'reversal', item.amount, key,
+                                        sequence=item.returned_at.isoformat()))
+        for payment in payments:
+            if payment.id not in fee_payment_ids or payment.id in represented_fees or payment.status != 'completed':
+                continue
+            received_at = payment.processed_at or payment.created_at
+            fee_events.append(Event(timezone.localtime(received_at).date(), f'payment:{payment.id}',
+                                    'receipt', payment.amount, sequence=received_at.isoformat()))
+        for event in fee_events:
+            if event.date > as_of or event.date < funded_date:
+                continue
+            before_fee = [item for item in events if (item.date, item.sequence) <= (event.date, event.sequence)]
+            unchanged = calculate(principal=loan.principal, brokerage=brokerage, annual_rate=rate,
+                                  funded_date=funded_date, as_of=event.date, events=before_fee,
+                                  application_order=LoanService.payment_application_order(loan),
+                                  interest_base=interest_base)
+            result['account_history'].append({
+                'date': event.date.isoformat(), 'event_id': event.key, 'kind': event.kind,
+                'amount': str(LoanService.money(event.amount)), 'reverses': event.reverses,
+                'application_order': '', 'balance_before': unchanged['payoff_today'],
+                'balance_after': unchanged['payoff_today'],
+                'allocations': {'principal': '0.00', 'brokerage': '0.00', 'interest': '0.00',
+                                'credit': '0.00', 'fees': str(LoanService.money(event.amount if event.kind == 'receipt' else -event.amount))},
+            })
+        result['account_history'].sort(key=lambda item: item['date'])
+        result['daily_payoff_available'] = True
+        result['calculation_warnings'] = []
+        return result
+
+    @staticmethod
+    def projected_open_payment_allocations(loan: Loan) -> dict:
+        """Project the fee, interest, and financed-principal split of open rows.
+
+        This starts from today's reconciled accounting buckets. Future interest
+        follows the loan's interest method; accrued interest and later charges
+        never earn interest. balance_after is what that debit would leave owing,
+        so the Balance column is one running total from today's payoff.
+        """
+        quote = LoanService.daily_payoff_breakdown(loan)
+        if not quote.get('daily_payoff_available'):
+            return {}
+        rows = [
+            (str(p.pk), p.scheduled_date, p.amount, LoanService.is_deferral_fee_payment(p))
+            for p in loan.payments.filter(
+                status__in=('scheduled', 'pending', 'unscheduled')
+            ).order_by('scheduled_date', 'created_at', 'id')
+        ]
+        projected, _remaining = LoanService._project_open_rows(loan, rows, quote)
+        return projected
+
+    @staticmethod
+    def _project_open_rows(loan: Loan, rows, quote: dict):
+        """Simulate rows [(key, date, amount, is_deferral_fee)] from today's quote.
+
+        Returns ({key: allocation}, amount still owed after the last row).
+        Deferral fees are separate from the loan balance and are passed through.
+        """
+        money = LoanService.money
+        buckets = {
+            'fees': Decimal(quote['unpaid_nsf_fees']),
+            'interest': Decimal(quote['earned_unpaid_interest']),
+            'brokerage': Decimal(quote['remaining_financed_brokerage']),
+            'principal': Decimal(quote['remaining_cash_principal']),
+        }
+        order = (
+            ('brokerage', 'principal', 'fees', 'interest')
+            if LoanService.payment_application_order(loan) == 'principal_first'
+            else ('fees', 'interest', 'brokerage', 'principal')
+        )
+
+        # A credit already belongs to the customer, so consume it before
+        # projecting additional receipts.
+        credit = Decimal(quote.get('unapplied_credit') or '0.00')
+        for name in order:
+            applied = min(credit, buckets[name])
+            buckets[name] -= applied
+            credit -= applied
+
+        annual_rate = Decimal(quote['annual_rate_percent'])
+        flat_base = (
+            LoanService.initial_interest_base(loan)
+            if LoanService.uses_initial_balance_interest(loan) else None
+        )
+        cursor = timezone.localdate()
+        projections = {}
+
+        for key, scheduled_date, amount, is_deferral_fee in rows:
+            if is_deferral_fee:
+                projections[key] = {
+                    'interest': '0.00', 'principal': '0.00', 'cash_principal': '0.00',
+                    'financed_brokerage': '0.00', 'fees': str(money(amount)), 'credit': '0.00',
+                    'balance_after': str(money(max(sum(buckets.values()), Decimal('0.00')))),
+                }
+                continue
+            effective_date = max(scheduled_date or cursor, cursor)
+            days = max((effective_date - cursor).days, 0)
+            outstanding = buckets['principal'] + buckets['brokerage']
+            if flat_base is None:
+                interest_bearing = outstanding
+            else:
+                interest_bearing = flat_base if outstanding > 0 else Decimal('0.00')
+            future_interest = (
+                interest_bearing * annual_rate / Decimal('36500') * Decimal(days)
+            )
+            buckets['interest'] = money(buckets['interest'] + future_interest)
+            cursor = effective_date
+
+            remaining = money(amount or Decimal('0.00'))
+            allocation = {name: Decimal('0.00') for name in buckets}
+            for name in order:
+                applied = min(remaining, buckets[name])
+                buckets[name] -= applied
+                remaining -= applied
+                allocation[name] = applied
+
+            projections[key] = {
+                'interest': str(money(allocation['interest'])),
+                'principal': str(money(allocation['principal'] + allocation['brokerage'])),
+                'cash_principal': str(money(allocation['principal'])),
+                'financed_brokerage': str(money(allocation['brokerage'])),
+                'fees': str(money(allocation['fees'])),
+                'credit': str(money(remaining)),
+                'balance_after': str(money(sum(buckets.values()))),
+            }
+
+        return projections, money(sum(buckets.values()))
+
+    @staticmethod
+    def get_interest_breakdown(loan: Loan, as_of_date=None, *, include_timeline: bool = True) -> dict:
+        """Return scheduled pricing alongside a dated daily-simple payoff.
+
+        Historical gaps leave the scheduled comparison visible, but suppress
+        a payoff quote until the missing financial events are reconciled.
         """
         money = LoanService.money
         principal = loan.principal or Decimal('0.00')
@@ -216,7 +513,9 @@ class LoanService:
         else:
             brokerage_fee = Decimal('0.00')
 
-        planned_interest = (loan.fee or Decimal('0.00')) - brokerage_fee
+        nsf_charges = LoanService.recorded_collection_failure_charges(loan)
+        nsf_total = sum((item['nsf_fee'] for item in nsf_charges), Decimal('0.00'))
+        planned_interest = (loan.fee or Decimal('0.00')) - brokerage_fee - nsf_total
         if planned_interest < 0:
             planned_interest = Decimal('0.00')
         planned_interest = money(planned_interest)
@@ -295,7 +594,24 @@ class LoanService:
                 })
 
         failed_section = LoanService._failed_payment_interest_section(
-            loan, planned_interest
+            loan, planned_interest + nsf_total
+        )
+        daily_breakdown = LoanService.daily_payoff_breakdown(
+            loan,
+            as_of_date=as_of,
+            include_timeline=include_timeline,
+        )
+        if daily_breakdown.get('daily_payoff_available'):
+            payoff_today = Decimal(daily_breakdown['payoff_today'])
+            actual_interest = Decimal(daily_breakdown['earned_interest_total'])
+            interest_adjustment = money(actual_interest - planned_interest)
+            unused_daily_interest = money(max(remaining_balance - payoff_today, Decimal('0.00')))
+            rounded_daily = Decimal(daily_breakdown['daily_interest'])
+            timeline = daily_breakdown.pop('interest_timeline', [])
+
+        scheduled_outstanding = money(loan.balance or Decimal('0.00'))
+        future_interest_saved = money(
+            max(scheduled_outstanding - payoff_today, Decimal('0.00'))
         )
 
         return {
@@ -313,9 +629,20 @@ class LoanService:
             'actual_interest': str(actual_interest),
             'interest_adjustment': str(interest_adjustment),
             'unused_daily_interest': str(unused_daily_interest),
-            'payoff_today': str(payoff_today),
+            'payoff_today': (
+                None if daily_breakdown.get('daily_payoff_available') is False
+                else str(payoff_today)
+            ),
+            'scheduled_outstanding': str(scheduled_outstanding),
+            'future_interest_saved': str(future_interest_saved),
+            'nsf_charges': [
+                {**item, 'nsf_fee': str(item['nsf_fee']),
+                 'extension_interest': str(item['extension_interest'])}
+                for item in nsf_charges
+            ],
             'timeline': timeline,
             **failed_section,
+            **daily_breakdown,
         }
 
     @staticmethod
@@ -325,6 +652,8 @@ class LoanService:
         breakdown = LoanService.get_interest_breakdown(
             loan, as_of_date=as_of_date, include_timeline=False
         )
+        if breakdown['payoff_today'] is None:
+            return None, None
         return (
             money(Decimal(breakdown['payoff_today'])),
             money(Decimal(breakdown['unused_daily_interest'])),
@@ -337,6 +666,7 @@ class LoanService:
         Create the customer's first pending loan application after signup.
         Prevents duplicate active/pending applications.
         """
+        Customer.objects.select_for_update().get(pk=customer.pk)
         blocking_statuses = list(LoanService.BLOCKING_APPLICATION_STATUSES)
 
         existing_loan = customer.loans.filter(
@@ -391,6 +721,7 @@ class LoanService:
                 start_date=first_date,
                 num_payments=formula.default_number_of_payments,
                 frequency_days=formula.default_frequency_days,
+                interest_base=amounts['total_amount'],
             )
 
             fee = total_amount - principal
@@ -415,6 +746,7 @@ class LoanService:
             is_active=True,
             previous_loan=previous_loan,
             notes=notes,
+            interest_method=Loan.INTEREST_INITIAL_BALANCE,
         )
 
         if formula:
@@ -429,7 +761,7 @@ class LoanService:
             )
 
         return loan
-    
+
     BLOCKING_APPLICATION_STATUSES = (
         'ibv_pending',
         'pending',
@@ -437,7 +769,29 @@ class LoanService:
         'pending_id',
         'pending_funding',
         'active',
+        'defaulted',
+        'stopped',
     )
+    APPROVAL_STAGE_STATUSES = (
+        'ibv_pending',
+        'pending',
+        'pending_signature',
+        'pending_id',
+        'pending_funding',
+    )
+
+    @staticmethod
+    def open_installment_status(loan: Loan) -> str:
+        """Hold the schedule until funding so collections are not sent early.
+
+        Renewals and other loans still in approval use unscheduled. A funded
+        loan, including right after Fund, uses scheduled.
+        """
+        if getattr(loan, 'funded_at', None):
+            return 'scheduled'
+        if loan.status in LoanService.APPROVAL_STAGE_STATUSES:
+            return 'unscheduled'
+        return 'scheduled'
 
     @staticmethod
     def can_start_new_application(customer: Customer) -> bool:
@@ -456,6 +810,7 @@ class LoanService:
         Previous loans are kept. Customer onboarding is reset so IBV and
         contract run again on the new loan.
         """
+        Customer.objects.select_for_update().get(pk=customer.pk)
         if customer.loans.filter(
             status__in=LoanService.BLOCKING_APPLICATION_STATUSES
         ).exists():
@@ -466,19 +821,27 @@ class LoanService:
         if not customer.loans.filter(status__in=['human_declined', 'expired']).exists():
             raise ValueError('Only declined or expired applicants can start a new application.')
 
+        from banking.ibv_request import FRESH_FLINKS_LOGIN_ERROR
         from banking.models import BankConnection
         from activity.services import log_staff_action
 
         BankConnection.objects.filter(customer=customer, is_active=True).update(
             is_active=False
         )
+        BankConnection.objects.filter(customer=customer, provider='flinks').update(
+            is_active=False,
+            sync_status='failed',
+            sync_error=FRESH_FLINKS_LOGIN_ERROR,
+        )
 
         customer.banking_verified = False
+        customer.ibv_refill_requested = True
         customer.contract_completed = False
         customer.onboarding_stage = 'banking_verification'
         customer.save(
             update_fields=[
                 'banking_verified',
+                'ibv_refill_requested',
                 'contract_completed',
                 'onboarding_stage',
                 'updated_at',
@@ -533,6 +896,7 @@ class LoanService:
             IN_PROGRESS_APPLICATION_STATUSES,
         )
 
+        Customer.objects.select_for_update().get(pk=customer.pk)
         old_loan = eligible_early_renewal_loan(customer)
         if old_loan is None:
             in_progress = customer.loans.filter(
@@ -556,12 +920,28 @@ class LoanService:
             customer.requested_loan_amount = LoanService.money(requested_amount)
             customer.save(update_fields=['requested_loan_amount', 'updated_at'])
 
-        customer.contract_completed = False
-        customer.onboarding_stage = (
-            'contract' if customer.banking_verified else 'banking_verification'
+        from banking.ibv_request import FRESH_FLINKS_LOGIN_ERROR
+        from banking.models import BankConnection
+
+        BankConnection.objects.filter(customer=customer, provider='flinks').update(
+            is_active=False,
+            sync_status='failed',
+            sync_error=FRESH_FLINKS_LOGIN_ERROR,
         )
+        customer.banking_verified = False
+        customer.ibv_refill_requested = True
+        customer.ibv_source = ''
+        customer.contract_completed = False
+        customer.onboarding_stage = 'banking_verification'
         customer.save(
-            update_fields=['contract_completed', 'onboarding_stage', 'updated_at']
+            update_fields=[
+                'banking_verified',
+                'ibv_refill_requested',
+                'ibv_source',
+                'contract_completed',
+                'onboarding_stage',
+                'updated_at',
+            ]
         )
 
         principal = customer.requested_loan_amount or Decimal('0.00')
@@ -569,13 +949,14 @@ class LoanService:
             principal = Decimal(str(principal))
         if principal <= 0:
             principal = LoanService.money(old_loan.principal or Decimal('0.00'))
-        old_balance = LoanService.money(old_loan.balance or Decimal('0.00'))
+        from loans.renewal import settlement_amount
+        old_balance = settlement_amount(old_loan)
         if principal <= old_balance:
             raise ValueError(
                 'New loan amount must be greater than the old loan balance.'
             )
 
-        status = 'pending_signature' if customer.banking_verified else 'ibv_pending'
+        status = 'ibv_pending'
         loan = LoanService._create_priced_application(
             customer,
             status=status,
@@ -594,21 +975,101 @@ class LoanService:
             title='Early Renewal Started',
             description=(
                 f'{actor} started an early renewal. New loan ${loan.principal} will '
-                f'pay off remaining ${LoanService.money(old_loan.balance)} on the '
+                f'pay off remaining ${old_balance} on the '
                 'current loan at funding. The client receives the difference.'
             ),
             metadata={
                 'action': 'start_early_renewal',
                 'previous_loan_id': str(old_loan.id),
-                'old_balance': str(LoanService.money(old_loan.balance)),
+                'old_balance': str(old_balance),
                 'new_principal': str(loan.principal),
             },
         )
+        from loans.collection_state import sync_customer_status
+        sync_customer_status(loan)
+        return loan
+
+    @staticmethod
+    @transaction.atomic
+    def start_paid_off_renewal(customer: Customer, *, user=None, requested_amount=None) -> Loan:
+        """Open a new loan after payoff. Nothing is withheld from the new advance."""
+        from activity.services import actor_label, log_staff_action
+        from banking.ibv_request import FRESH_FLINKS_LOGIN_ERROR
+        from banking.models import BankConnection
+
+        Customer.objects.select_for_update().get(pk=customer.pk)
+        paid_off = (
+            customer.loans.filter(status='paid_off').order_by('-created_at').first()
+        )
+        if paid_off is None:
+            raise ValueError('A renewal without a balance transfer requires a paid-off loan.')
+        if customer.loans.filter(status__in=LoanService.BLOCKING_APPLICATION_STATUSES).exists():
+            raise ValueError(
+                'A renewal cannot be started while another application or loan is open.'
+            )
+        if requested_amount is None:
+            raise ValueError('Choose the new loan amount.')
+        principal = LoanService.money(requested_amount)
+        if principal <= 0:
+            raise ValueError('Enter a valid loan amount.')
+
+        customer.requested_loan_amount = principal
+        BankConnection.objects.filter(customer=customer, provider='flinks').update(
+            is_active=False,
+            sync_status='failed',
+            sync_error=FRESH_FLINKS_LOGIN_ERROR,
+        )
+        customer.banking_verified = False
+        customer.ibv_refill_requested = True
+        customer.ibv_source = ''
+        customer.contract_completed = False
+        customer.onboarding_stage = 'banking_verification'
+        customer.save(
+            update_fields=[
+                'requested_loan_amount',
+                'banking_verified',
+                'ibv_refill_requested',
+                'ibv_source',
+                'contract_completed',
+                'onboarding_stage',
+                'updated_at',
+            ]
+        )
+        loan = LoanService._create_priced_application(
+            customer,
+            status='ibv_pending',
+            previous_loan=None,
+            notes=f'Renewal after paid-off loan {paid_off.id}. No balance transfer.',
+        )
+        loan.renewal_source_loan = paid_off
+        loan.save(update_fields=['renewal_source_loan', 'updated_at'])
+        actor = actor_label(user) if user else 'Staff'
+        log_staff_action(
+            customer=customer,
+            loan=loan,
+            user=user if getattr(user, 'is_authenticated', False) else None,
+            type_value='loan_renewed',
+            title='Renewal Started',
+            description=(
+                f'{actor} started a renewal for ${loan.principal}. '
+                'The paid-off loan stays closed and the full new amount is sent.'
+            ),
+            metadata={
+                'action': 'start_paid_off_renewal',
+                'paid_off_loan_id': str(paid_off.id),
+                'new_principal': str(loan.principal),
+            },
+        )
+        from loans.collection_state import sync_customer_status
+        sync_customer_status(loan)
         return loan
 
     @staticmethod
     def finalize_early_renewal_funding(loan: Loan, *, user=None) -> Decimal:
+        from loans.collection_state import sync_customer_status
+
         if not getattr(loan, 'previous_loan_id', None):
+            sync_customer_status(loan)
             return Decimal('0.00')
         return LoanService.complete_early_renewal_payoff(loan, user=user)
 
@@ -633,33 +1094,37 @@ class LoanService:
 
         previous = Loan.objects.select_for_update().get(pk=previous.pk)
         note = f'Early renewal payoff from loan {loan.id}'
-        existing = previous.payments.filter(type='manual', notes=note).first()
+        existing = previous.payments.filter(type='manual', notes__startswith=note).first()
         if existing:
             stored = LoanService.money(loan.renewal_payoff_amount or existing.amount)
             return stored
 
-        payoff = LoanService.money(previous.balance or Decimal('0.00'))
+        from loans.renewal import processing_collection_summary, settlement_amount
+        payoff = settlement_amount(previous)
+        processing = processing_collection_summary(previous)
+        if processing['count']:
+            note = (
+                f'{note}\nProcessing payments excluded from payoff: '
+                f'{processing["count"]} totaling ${processing["amount"]}. '
+                'They stay on this loan until they settle or return.'
+            )
         if payoff <= 0:
             if loan.renewal_payoff_amount is None:
                 loan.renewal_payoff_amount = Decimal('0.00')
                 loan.save(update_fields=['renewal_payoff_amount', 'updated_at'])
             return Decimal('0.00')
 
-        Payment.objects.create(
-            loan=previous,
-            amount=payoff,
-            type='manual',
-            status='completed',
-            scheduled_date=timezone.localdate(),
-            original_date=timezone.localdate(),
-            processed_at=timezone.now(),
+        LoanService.record_payment(
+            previous,
+            payoff,
+            payment_type='manual',
             notes=note,
-            created_by=user if getattr(user, 'is_authenticated', False) else None,
+            user=user,
         )
-        previous.apply_payment(payoff, user=user)
-        LoanService._align_scheduled_payments_to_balance(previous)
         loan.renewal_payoff_amount = payoff
         loan.save(update_fields=['renewal_payoff_amount', 'updated_at'])
+        from loans.collection_state import sync_customer_status
+        sync_customer_status(loan)
         log_staff_action(
             customer=loan.customer,
             loan=loan,
@@ -674,6 +1139,8 @@ class LoanService:
                 'action': 'early_renewal_payoff',
                 'previous_loan_id': str(previous.id),
                 'payoff_amount': str(payoff),
+                'processing_payments_excluded': str(processing['amount']),
+                'processing_payment_count': processing['count'],
             },
         )
         return payoff
@@ -683,8 +1150,13 @@ class LoanService:
     def approve_loan(loan: Loan, approved_by=None, notes: str = None, source='human') -> Loan:
         if source != 'human':
             raise ValueError('AI decisions must be recorded with set_ai_decision.')
-        if loan.status not in ['pending', 'pending_signature', 'pending_id']:
+        if loan.status not in ['ibv_pending', 'pending', 'pending_signature', 'pending_id']:
             raise ValueError(f"Cannot approve loan in status: {loan.status}")
+
+        from loans.ibv_policy import can_skip_ibv, skip_ibv, require_ibv
+        if can_skip_ibv(loan):
+            loan = skip_ibv(loan, user=approved_by)
+        require_ibv(loan)
 
         from activity.services import actor_label, log_staff_action
 
@@ -724,7 +1196,7 @@ class LoanService:
         queue_decision_webhook(loan, 'approved')
 
         return loan
-    
+
     @staticmethod
     @transaction.atomic
     def decline_loan(
@@ -980,10 +1452,8 @@ class LoanService:
         if principal <= 0:
             raise ValueError('Approved amount must be greater than zero.')
         if loan.previous_loan_id:
-            old_balance = LoanService.money(
-                (loan.previous_loan.balance if loan.previous_loan else Decimal('0.00'))
-                or Decimal('0.00')
-            )
+            from loans.renewal import settlement_amount
+            old_balance = settlement_amount(loan.previous_loan) if loan.previous_loan else Decimal('0.00')
             if principal <= old_balance:
                 raise ValueError(
                     'New loan amount must be greater than the old loan balance.'
@@ -1024,12 +1494,14 @@ class LoanService:
         )
 
         return loan
-    
+
     @staticmethod
     @transaction.atomic
     def fund_loan(loan: Loan, method: str = 'eft', reference: str = '', user=None) -> Loan:
         if loan.status != 'pending_funding':
             raise ValueError(f"Cannot fund loan in status: {loan.status}")
+        from loans.ibv_policy import require_ibv
+        require_ibv(loan)
         if not loan.contract_signed:
             raise ValueError('Contract must be signed before funding.')
         if loan.government_id_required and not loan.has_government_id:
@@ -1119,8 +1591,8 @@ class LoanService:
         if not loan:
             raise ValueError('No application available for signature.')
 
-        if not customer.banking_verified:
-            raise ValueError('Banking verification must be completed before signing.')
+        from loans.ibv_policy import require_ibv
+        require_ibv(loan)
 
         if loan.status not in ['pending_signature', 'pending_funding', 'pending_id']:
             LoanService.mark_pending_signature(loan)
@@ -1190,7 +1662,7 @@ class LoanService:
             loan.save(update_fields=['status', 'updated_at'])
 
         return loan
-    
+
     @staticmethod
     @transaction.atomic
     def record_payment(
@@ -1215,15 +1687,19 @@ class LoanService:
         amount = LoanService.money(amount)
         if amount <= 0:
             raise ValueError('Amount must be greater than zero.')
+        received_date = LoanService.normalize_received_payment_date(received_date)
+        LoanService.assert_receipt_within_payoff(loan, amount, as_of_date=received_date)
+        recognized_interest = LoanService._recognize_daily_interest(loan, as_of_date=received_date)
         balance = LoanService.money(loan.balance or Decimal('0.00'))
         if amount > balance:
             raise ValueError(
                 f'Amount cannot exceed the remaining balance of ${balance}.'
             )
 
-        received_date = LoanService.normalize_received_payment_date(received_date)
-        forgive = LoanService._unused_interest_to_forgive(loan, amount)
+        forgive = LoanService._unused_interest_to_forgive(loan, amount, as_of_date=received_date)
         payment_notes = notes or ''
+        if recognized_interest:
+            payment_notes = f'{payment_notes}\nEarned daily interest recognized: ${recognized_interest}'.strip()
         if forgive > 0:
             forgive_line = (
                 f'{LoanService.RECORDED_INTEREST_FORGIVEN_NOTE}{forgive}'
@@ -1248,6 +1724,8 @@ class LoanService:
         if forgive > 0:
             LoanService._apply_interest_forgiveness(loan, forgive)
         loan.apply_payment(amount, user=user)
+        from .collection_state import recover_after_receipt
+        loan = recover_after_receipt(loan, payment, user=user)
         LoanService._align_scheduled_payments_to_balance(loan)
 
         from activity.services import actor_label, log_staff_action
@@ -1275,8 +1753,11 @@ class LoanService:
                     'type': payment_type,
                     'received_date': str(received_date),
                     'interest_forgiven': str(forgive),
+                    'earned_interest_recognized': str(recognized_interest),
                 },
             )
+        from .collection_state import sync_customer_status
+        sync_customer_status(loan)
         return payment
 
     RECORDED_INTEREST_FORGIVEN_NOTE = 'Unused daily interest forgiven: $'
@@ -1294,11 +1775,28 @@ class LoanService:
         return Decimal('0.00')
 
     @staticmethod
-    def _unused_interest_to_forgive(loan: Loan, amount: Decimal) -> Decimal:
+    def _recognize_daily_interest(loan: Loan, as_of_date=None) -> Decimal:
+        """Recognize earned interest beyond the existing scheduled balance at receipt."""
+        payoff, _unused = LoanService.payoff_today_amount(loan, as_of_date=as_of_date)
+        if payoff is None:
+            return Decimal('0.00')
+        addition = LoanService.money(payoff - loan.balance)
+        if addition <= 0:
+            return Decimal('0.00')
+        loan.balance += addition
+        loan.total_amount += addition
+        loan.fee += addition
+        loan.save(update_fields=['balance', 'total_amount', 'fee', 'updated_at'])
+        return addition
+
+    @staticmethod
+    def _unused_interest_to_forgive(loan: Loan, amount: Decimal, as_of_date=None) -> Decimal:
         """Forgive leftover unearned interest when the payment pays the loan off today."""
         money = LoanService.money
         amount = money(amount)
-        payoff, _unused = LoanService.payoff_today_amount(loan)
+        payoff, _unused = LoanService.payoff_today_amount(loan, as_of_date=as_of_date)
+        if payoff is None:
+            return Decimal('0.00')
         if amount < payoff:
             return Decimal('0.00')
         forgive = money((loan.balance or Decimal('0.00')) - amount)
@@ -1446,6 +1944,8 @@ class LoanService:
 
     @staticmethod
     def _assert_recorded_payment_mutable(payment: Payment, loan: Loan) -> None:
+        if LoanService.is_deferral_fee_payment(payment):
+            raise ValueError('Deferral fee receipts cannot be edited as loan repayments.')
         if not LoanService.is_recorded_staff_payment(payment):
             raise ValueError(
                 'Only recorded Interac, manual, or rebate rows can be reverted or updated.'
@@ -1472,6 +1972,8 @@ class LoanService:
             loan.status = restore
             loan.is_active = restore == 'active'
         loan.save(update_fields=['balance', 'status', 'is_active', 'updated_at'])
+        from .collection_state import undo_receipt_recovery
+        undo_receipt_recovery(loan, payment, user=user)
 
     @staticmethod
     def _strip_forgiven_interest_note(notes: str) -> str:
@@ -1551,6 +2053,11 @@ class LoanService:
         previous_date = payment.scheduled_date
         LoanService._unapply_recorded_payment(loan, payment, user=user)
 
+        # Exclude the old receipt from payoff replay while correcting it.
+        payment.status = 'cancelled'
+        payment._suppress_payment_activity = True
+        payment.save(update_fields=['status'])
+
         next_amount = previous_amount if amount is None else LoanService.money(amount)
         if next_amount <= 0:
             raise ValueError('Amount must be greater than zero.')
@@ -1562,11 +2069,14 @@ class LoanService:
         next_date = payment.scheduled_date
         if received_date is not None and received_date != payment.scheduled_date:
             next_date = LoanService.normalize_received_payment_date(received_date)
+        if payment.type != 'rebate':
+            # Same limit as a new receipt: the corrected amount cannot overpay.
+            LoanService.assert_receipt_within_payoff(loan, next_amount, as_of_date=next_date)
 
         forgive = (
             Decimal('0.00')
             if payment.type == 'rebate'
-            else LoanService._unused_interest_to_forgive(loan, next_amount)
+            else LoanService._unused_interest_to_forgive(loan, next_amount, as_of_date=next_date)
         )
         notes = LoanService._strip_forgiven_interest_note(payment.notes or '')
         if forgive > 0:
@@ -1595,6 +2105,8 @@ class LoanService:
         if forgive > 0:
             LoanService._apply_interest_forgiveness(loan, forgive)
         loan.apply_payment(next_amount, user=user)
+        from .collection_state import recover_after_receipt
+        loan = recover_after_receipt(loan, payment, user=user)
         LoanService._align_scheduled_payments_to_balance(loan)
 
         from activity.services import actor_label, log_staff_action
@@ -1627,13 +2139,250 @@ class LoanService:
             )
         return payment
 
+    OPEN_INSTALLMENT_STATUSES = ('scheduled', 'pending', 'unscheduled')
+    TRUE_UP_MAX_STEPS = 120
+
     @staticmethod
-    def _trim_scheduled_payments_to_balance(loan: Loan, *, statuses=('scheduled',)) -> None:
+    def close_if_fully_paid(loan: Loan, *, user=None) -> bool:
+        """Close a collecting loan whose daily payoff has reached zero.
+
+        Unearned future interest is dropped (early payoff), remaining loan
+        installments are cancelled so nothing more is debited, and the loan is
+        marked paid off. Separate deferral-fee rows stay open and keep the loan
+        collecting until they are paid. A debit already in flight cannot be
+        recalled; if it settles it shows as customer credit.
+        """
+        money = LoanService.money
+        if loan.status not in ('active', 'defaulted', 'stopped') or not loan.funded_at:
+            return False
+        quote = LoanService.daily_payoff_breakdown(loan, check_stored_balance=False)
+        if not quote.get('daily_payoff_available') or money(Decimal(quote['payoff_today'])) > 0:
+            return False
+        cancelled = (
+            loan.payments.filter(status__in=('scheduled', 'unscheduled'))
+            .exclude(LoanService.deferral_fee_filter())
+            .update(status='cancelled')
+        )
+        completed = LoanService._installment_sum(loan, ('completed',))
+        in_flight = LoanService._installment_sum(loan, ('pending',))
+        loan.balance = in_flight
+        loan.total_amount = money(completed + in_flight)
+        loan.fee = money(max(loan.total_amount - (loan.principal or Decimal('0.00')), Decimal('0.00')))
+        loan.save(update_fields=['balance', 'total_amount', 'fee', 'updated_at'])
+        has_open_fee = loan.payments.filter(
+            LoanService.deferral_fee_filter(), status__in=LoanService.OPEN_INSTALLMENT_STATUSES,
+        ).exists()
+        if not has_open_fee and loan.status != 'paid_off':
+            previous_status = loan.status
+            loan.status = 'paid_off'
+            loan.is_active = False
+            loan._activity_actor = user
+            loan.save(update_fields=['status', 'is_active', 'updated_at'])
+            loan.log_state_event(
+                event_type='paid_off', previous_status=previous_status, new_status='paid_off',
+                user=user, notes='Daily payoff reached $0; remaining installments cancelled.',
+            )
+        if cancelled:
+            logger.info('Loan %s fully paid: %s open installments cancelled', loan.pk, cancelled)
+        return True
+
+    @staticmethod
+    def _installment_sum(loan: Loan, statuses) -> Decimal:
+        """Sum of loan installments (deferral fees excluded) in the given statuses."""
+        money = LoanService.money
+        return money(sum(
+            (money(p.amount or Decimal('0.00')) for p in loan.payments.filter(status__in=statuses)
+             if not LoanService.is_deferral_fee_payment(p)),
+            Decimal('0.00'),
+        ))
+
+    @staticmethod
+    def true_up_flat_interest_schedule(loan: Loan) -> bool:
+        """Flat-interest loans: make the open schedule collect exactly what is owed.
+
+        Every day until the last installment earns flat interest on X, so a
+        longer term (NSF recovery, deferral, adjusted schedule) automatically
+        includes the interest for its extra days. Installments stay at the
+        regular amount (cap); only the last one differs, and it leaves $0.
+        In-flight (pending) rows are never changed. Returns True on change.
+        """
+        money = LoanService.money
+        if not LoanService.uses_initial_balance_interest(loan) or not loan.funded_at:
+            return False
+        if loan.status not in ('active', 'defaulted', 'stopped'):
+            return False
+        quote = LoanService.daily_payoff_breakdown(loan, check_stored_balance=False)
+        if not quote.get('daily_payoff_available'):
+            return False  # Missing evidence is not guessed.
+        if money(Decimal(quote['payoff_today'])) <= 0:
+            return False
+
+        open_rows = list(
+            loan.payments.filter(status__in=LoanService.OPEN_INSTALLMENT_STATUSES)
+            .order_by('scheduled_date', 'created_at', 'id')
+        )
+        cap = LoanService.regular_installment_amount(loan)
+        if cap <= 0:
+            cap = max((money(r.amount or Decimal('0.00')) for r in open_rows), default=Decimal('0.00'))
+        if cap <= 0:
+            return False
+        frequency_days = LoanService._schedule_frequency_days(loan)
+        new_status = (
+            'unscheduled' if loan.status == 'stopped' or loan.collection_mode == 'interac' else 'scheduled'
+        )
+        plan = [{
+            'row': r, 'key': str(r.pk), 'date': r.scheduled_date,
+            'original': r.original_date or r.scheduled_date,
+            'amount': money(r.amount or Decimal('0.00')),
+            'fee_only': LoanService.is_deferral_fee_payment(r),
+            'fixed': r.status == 'pending',
+        } for r in open_rows]
+
+        def editable():
+            return [item for item in plan
+                    if not item['fee_only'] and not item['fixed'] and not item.get('removed')]
+
+        def simulate():
+            rows = [(item['key'], item['date'], item['amount'], item['fee_only'])
+                    for item in plan if not item.get('removed')]
+            return LoanService._project_open_rows(loan, rows, quote)
+
+        new_index = 0
+        for _step in range(LoanService.TRUE_UP_MAX_STEPS):
+            projected, remaining = simulate()
+            over = money(sum(
+                (Decimal(projected[item['key']]['credit']) for item in plan
+                 if not item.get('removed') and not item['fee_only']),
+                Decimal('0.00'),
+            ))
+            if remaining <= 0 and over <= 0:
+                break
+            rows = editable()
+            if over > 0:
+                if not rows:
+                    break  # Only in-flight rows left; any credit is shown, not hidden.
+                last = rows[-1]
+                if last['amount'] > over:
+                    last['amount'] = money(last['amount'] - over)
+                else:
+                    last['removed'] = True
+                continue
+            if rows and rows[-1]['amount'] < cap:
+                last = rows[-1]
+                last['amount'] = money(min(cap, last['amount'] + remaining))
+                continue
+            anchor = next((item for item in reversed(plan) if not item.get('removed')), None)
+            original = (anchor['original'] if anchor else timezone.localdate()) + timedelta(days=frequency_days)
+            if original <= timezone.localdate():
+                original = timezone.localdate() + timedelta(days=frequency_days)
+            fields = business_calendar.payment_date_fields(original)
+            new_index += 1
+            plan.append({
+                'row': None, 'key': f'new-{new_index}', 'date': fields['scheduled_date'],
+                'original': fields['original_date'], 'fields': fields,
+                'amount': money(min(cap, remaining)), 'fee_only': False, 'fixed': False,
+            })
+        else:
+            logger.warning('Flat-interest true-up did not settle for loan %s; schedule left unchanged', loan.pk)
+            return False
+
+        changed = False
+        for item in plan:
+            row = item['row']
+            if row is None:
+                if not item.get('removed') and item['amount'] > 0:
+                    Payment.objects.create(
+                        loan=loan, amount=item['amount'], type='scheduled', status=new_status,
+                        **item['fields'],
+                    )
+                    changed = True
+                continue
+            if item.get('removed') or item['amount'] <= 0:
+                row.delete()
+                changed = True
+            elif money(row.amount or Decimal('0.00')) != item['amount']:
+                row.amount = item['amount']
+                row._suppress_payment_activity = True
+                row.save(update_fields=['amount'])
+                changed = True
+
+        # The contract follows the schedule: total = paid + still to collect.
+        completed = LoanService._installment_sum(loan, ('completed',))
+        open_total = LoanService._installment_sum(loan, LoanService.OPEN_INSTALLMENT_STATUSES)
+        total = money(completed + open_total)
+        if (money(loan.balance or Decimal('0.00')), money(loan.total_amount or Decimal('0.00'))) != (open_total, total):
+            loan.balance = open_total
+            loan.total_amount = total
+            loan.fee = money(max(total - (loan.principal or Decimal('0.00')), Decimal('0.00')))
+            loan.save(update_fields=['balance', 'total_amount', 'fee', 'updated_at'])
+            changed = True
+        return changed
+
+    @staticmethod
+    def schedule_loan_true_up(loan_id, using='default') -> None:
+        """Run the paid-off check and flat-interest true-up once, after commit."""
+        if loan_id is None or getattr(_true_up_state, 'running', False):
+            return
+        connection = transaction.get_connection(using)
+        # One run per loan per transaction. Django drops queued callbacks on
+        # rollback, so checking its queue never leaves a stale marker behind.
+        if connection.in_atomic_block and any(
+            getattr(entry[1], 'loan_true_up_id', None) == loan_id and not getattr(entry[1], 'executed', False)
+            for entry in connection.run_on_commit
+        ):
+            return
+
+        def run():
+            run.executed = True
+            _true_up_state.running = True
+            try:
+                with transaction.atomic(using=using):
+                    loan = Loan.objects.using(using).select_for_update().filter(pk=loan_id).first()
+                    if loan is not None and not LoanService.close_if_fully_paid(loan):
+                        LoanService.true_up_flat_interest_schedule(loan)
+            except Exception:
+                logger.exception('Loan true-up failed for %s', loan_id)
+            finally:
+                _true_up_state.running = False
+
+        run.loan_true_up_id = loan_id
+        transaction.on_commit(run, using=using)
+
+    @staticmethod
+    def assert_receipt_within_payoff(loan: Loan, amount: Decimal, *, as_of_date=None) -> None:
+        """Refuse a staff receipt that would overpay today's daily-interest payoff.
+
+        A collection still processing will also reduce the payoff, so it is
+        counted before the new receipt; otherwise the customer is overpaid
+        when it settles.
+        """
+        money = LoanService.money
+        quote = LoanService.daily_payoff_breakdown(loan, as_of_date=as_of_date, check_stored_balance=False)
+        if not quote.get('daily_payoff_available'):
+            return
+        payoff = money(Decimal(quote['payoff_today']))
+        in_flight = money(sum(
+            (c.amount or Decimal('0.00') for c in loan.collection_payments.filter(status='processing')
+             if not (c.payment_id and LoanService.is_deferral_fee_payment(c.payment))),
+            Decimal('0.00'),
+        ))
+        limit = money(max(payoff - in_flight, Decimal('0.00')))
+        if money(amount) <= limit:
+            return
+        if in_flight > 0:
+            raise ValueError(
+                f'A ${in_flight} collection is still processing and the payoff is ${payoff}. '
+                f'Record at most ${limit}, or wait for the collection to settle.'
+            )
+        raise ValueError(f'Amount exceeds the payoff of ${payoff}; the customer would be overpaid.')
+
+    @staticmethod
+    def _trim_scheduled_payments_to_balance(loan: Loan, *, statuses=('scheduled',), target=None) -> None:
         """Drop or shrink remaining installment rows so they match remaining balance."""
         money = LoanService.money
-        target = money(loan.balance or Decimal('0.00'))
+        target = money(loan.balance or Decimal('0.00')) if target is None else money(target)
         scheduled = list(
-            loan.payments.filter(status__in=statuses).order_by(
+            loan.payments.filter(status__in=statuses).exclude(LoanService.deferral_fee_filter()).order_by(
                 '-scheduled_date', '-created_at', '-id'
             )
         )
@@ -1664,7 +2413,7 @@ class LoanService:
         if amount <= 0:
             return
         last = (
-            loan.payments.filter(status=status)
+            loan.payments.filter(status=status).exclude(LoanService.deferral_fee_filter())
             .order_by('-scheduled_date', '-created_at', '-id')
             .first()
         )
@@ -1696,7 +2445,12 @@ class LoanService:
     def _align_scheduled_payments_to_balance(loan: Loan) -> None:
         money = LoanService.money
         target = money(loan.balance or Decimal('0.00'))
-        if loan.status == 'stopped':
+        if target == 0:
+            # Keep charge evidence instead of deleting its schedule rows.
+            # Do not cancel processor attempts already in flight.
+            loan.payments.filter(status__in=('scheduled', 'unscheduled')).exclude(LoanService.deferral_fee_filter()).update(status='cancelled')
+            return
+        if loan.status == 'stopped' or loan.collection_mode == 'interac':
             # Closed/inactive account: keep remaining rows unscheduled. Never
             # create live PAD; Reactivate Loan is what restarts collections.
             LoanService._trim_scheduled_payments_to_balance(
@@ -1709,7 +2463,7 @@ class LoanService:
                         money(row.amount or Decimal('0.00'))
                         for row in loan.payments.filter(
                             status__in=('scheduled', 'unscheduled')
-                        )
+                        ).exclude(LoanService.deferral_fee_filter())
                     ),
                     Decimal('0.00'),
                 )
@@ -1722,29 +2476,168 @@ class LoanService:
                     status='unscheduled',
                 )
             loan.unschedule_remaining_payments()
+            LoanService.repack_open_installments(loan)
             return
-        if target == 0:
-            # Payoff (including Interac on a previously stopped loan): drop
-            # leftover installment rows without creating scheduled PAD.
-            LoanService._trim_scheduled_payments_to_balance(
-                loan,
-                statuses=('scheduled', 'unscheduled'),
-            )
-            return
+        # Pending rows (collection in flight) still count toward the balance;
+        # ignoring them re-added that installment to the end of the schedule.
         current = money(
             sum(
                 (
                     money(row.amount or Decimal('0.00'))
-                    for row in loan.payments.filter(status='scheduled')
+                    for row in loan.payments.filter(status__in=('scheduled', 'pending')).exclude(LoanService.deferral_fee_filter())
                 ),
                 Decimal('0.00'),
             )
         )
         extra = money(current - target)
         if extra > 0:
-            LoanService._trim_scheduled_payments_to_balance(loan)
+            pending = money(
+                sum(
+                    (
+                        money(row.amount or Decimal('0.00'))
+                        for row in loan.payments.filter(status='pending').exclude(LoanService.deferral_fee_filter())
+                    ),
+                    Decimal('0.00'),
+                )
+            )
+            LoanService._trim_scheduled_payments_to_balance(loan, target=money(target - pending))
         elif extra < 0:
             LoanService._expand_scheduled_payments_by_amount(loan, money(-extra))
+        LoanService.repack_open_installments(loan)
+
+    @staticmethod
+    def interest_bearing_balance(loan: Loan, as_of_date=None) -> Decimal:
+        """Cash principal plus financed brokerage still allowed to earn interest.
+
+        Accrued interest and NSF or other added fees are payable, but they are
+        not part of this balance.
+        """
+        money = LoanService.money
+        breakdown = LoanService.daily_payoff_breakdown(loan, as_of_date=as_of_date)
+        if breakdown.get('daily_payoff_available'):
+            return money(
+                Decimal(breakdown['remaining_cash_principal'])
+                + Decimal(breakdown['remaining_financed_brokerage'])
+            )
+        principal = money(loan.principal or Decimal('0.00'))
+        brokerage_rate = loan.pricing_brokerage_percent
+        if brokerage_rate is None:
+            brokerage_rate = getattr(loan.formula, 'brokerage_percent', Decimal('0.00'))
+        brokerage = money(principal * (brokerage_rate or Decimal('0.00')) / Decimal('100'))
+        return money(principal + brokerage)
+
+    @staticmethod
+    def regular_installment_amount(loan: Loan) -> Decimal:
+        """Most common real installment, ignoring fee buckets and tiny one-off rows."""
+        money = LoanService.money
+        amounts = []
+        for payment in loan.payments.exclude(status='cancelled'):
+            if LoanService.is_deferral_fee_payment(payment):
+                continue
+            if LoanService.is_non_installment_fee_payment(payment):
+                continue
+            amount = money(payment.amount or Decimal('0.00'))
+            if amount > 0:
+                amounts.append(amount)
+        if not amounts:
+            return Decimal('0.00')
+        counts = Counter(amounts)
+        return max(counts, key=lambda amount: (counts[amount], amount))
+
+    @staticmethod
+    def repack_open_installments(loan: Loan) -> None:
+        """Make open rows the regular installment, with only the last one different.
+
+        NSF fee and extension-interest rows stay in the total, but they are not
+        left as a small stub followed by separate fee buckets. Deferral fees and
+        installments already above the regular amount are left alone.
+        """
+        money = LoanService.money
+        if not loan.payments.exclude(status='cancelled').filter(
+            models.Q(notes__startswith=LoanService.COLLECTION_FAILURE_FEE_NOTE)
+            | models.Q(notes__startswith=LoanService.COLLECTION_FAILURE_RECOVERY_NOTE)
+            | models.Q(notes__startswith=LoanService.COLLECTION_FAILURE_INTEREST_NOTE)
+        ).exists():
+            return
+        cap = LoanService.regular_installment_amount(loan)
+        if cap <= 0:
+            return
+        rows = list(
+            loan.payments.filter(status__in=('scheduled', 'unscheduled'))
+            .order_by('scheduled_date', 'created_at', 'id')
+        )
+        pool = []
+        for row in rows:
+            if LoanService.is_deferral_fee_payment(row):
+                continue
+            amount = money(row.amount or Decimal('0.00'))
+            failure_row = LoanService.is_non_installment_fee_payment(row)
+            if not failure_row and amount > cap:
+                continue
+            pool.append(row)
+        if len(pool) <= 1:
+            return
+        total = money(sum((money(row.amount or Decimal('0.00')) for row in pool), Decimal('0.00')))
+        if total <= 0:
+            return
+        amounts = []
+        remaining = total
+        while remaining > cap:
+            amounts.append(cap)
+            remaining = money(remaining - cap)
+        amounts.append(remaining)
+        current = [money(row.amount or Decimal('0.00')) for row in pool]
+        if current == amounts:
+            return
+
+        def failure_note(row):
+            return (row.notes or '').strip()
+
+        while len(pool) > len(amounts):
+            drop_at = None
+            for index, row in enumerate(pool):
+                if not failure_note(row):
+                    drop_at = index
+            if drop_at is None:
+                drop_at = len(pool) - 1
+            dropped = pool.pop(drop_at)
+            note = failure_note(dropped)
+            if note:
+                host = pool[-1]
+                for candidate in reversed(pool):
+                    if failure_note(candidate):
+                        host = candidate
+                        break
+                existing = failure_note(host)
+                if note not in existing:
+                    host.notes = f'{existing}\n{note}'.strip() if existing else note
+                    host.save(update_fields=['notes'])
+            dropped.delete()
+
+        frequency_days = LoanService._schedule_frequency_days(loan)
+        open_status = (
+            'unscheduled'
+            if loan.status == 'stopped' or loan.collection_mode == 'interac'
+            else 'scheduled'
+        )
+        while len(pool) < len(amounts):
+            last_date = pool[-1].scheduled_date or timezone.localdate()
+            date_fields = business_calendar.payment_date_fields(
+                last_date + timedelta(days=frequency_days)
+            )
+            created = Payment.objects.create(
+                loan=loan,
+                amount=amounts[len(pool)],
+                type='scheduled',
+                status=open_status,
+                **date_fields,
+            )
+            pool.append(created)
+
+        for row, amount in zip(pool, amounts):
+            if money(row.amount or Decimal('0.00')) != amount:
+                row.amount = amount
+                row.save(update_fields=['amount'])
 
     @staticmethod
     @transaction.atomic
@@ -1759,7 +2652,10 @@ class LoanService:
           + annual_rate/365 interest over the repayment plan  →  total_amount
         Then split total_amount across the formula payment count.
         """
-        Payment.objects.filter(loan=loan, status='scheduled').delete()
+        replace_statuses = ['scheduled']
+        if LoanService.open_installment_status(loan) == 'unscheduled':
+            replace_statuses.append('unscheduled')
+        Payment.objects.filter(loan=loan, status__in=replace_statuses).delete()
 
         principal = LoanService.money(loan.principal or Decimal('0.00'))
         if principal <= 0:
@@ -1776,6 +2672,9 @@ class LoanService:
                 start_date=first_date,
                 num_payments=formula.default_number_of_payments,
                 frequency_days=formula.default_frequency_days,
+                interest_base=(
+                    amounts['total_amount'] if LoanService.uses_initial_balance_interest(loan) else None
+                ),
             )
             fee = LoanService.money(total_amount - principal)
             loan.formula = formula
@@ -1837,6 +2736,7 @@ class LoanService:
         notes: str = '',
         month_days=None,
         preserve_totals: bool = False,
+        replace_open_extras: bool = False,
     ) -> list:
         """
         Replace remaining PAD rows for a new installment amount or count.
@@ -1874,6 +2774,8 @@ class LoanService:
         total_amount = None
         balance_due = None
         formula = loan.formula
+        funded_reprice = False
+        paid_total = Decimal('0.00')
 
         if preserve_totals:
             balance_due = LoanService.money(loan.balance or Decimal('0.00'))
@@ -1906,82 +2808,144 @@ class LoanService:
                         f'Use at least ${minimum_payment}.'
                     )
         else:
-            formula = LoanService.get_formula_for_amount(principal) or loan.formula
-            if formula:
-                amounts = LoanService.calculate_from_formula(formula, principal)
-                priced_principal = amounts['total_amount']
-                annual_rate = formula.annual_interest_rate
-            else:
-                priced_principal = principal
-                annual_rate = Decimal('0.00')
-
-            paid_total = loan.payments.filter(status='completed').aggregate(
+            paid_total = loan.payments.filter(status='completed').exclude(LoanService.deferral_fee_filter()).aggregate(
                 total=models.Sum('amount')
             )['total'] or Decimal('0.00')
+            account = (
+                LoanService.daily_payoff_breakdown(loan)
+                if loan.funded_at else {}
+            )
+            if loan.funded_at and account.get('daily_payoff_available'):
+                funded_reprice = True
+                payoff_today = LoanService.money(Decimal(account['payoff_today']))
+                financed_balance = LoanService.money(
+                    Decimal(account['remaining_cash_principal'])
+                    + Decimal(account['remaining_financed_brokerage'])
+                )
+                financed_balance = min(financed_balance, payoff_today)
+                fixed_balance = LoanService.money(
+                    max(payoff_today - financed_balance, Decimal('0.00'))
+                )
+                annual_rate = Decimal(account['annual_rate_percent'])
 
-            if calculation_mode == 'number_of_payments':
-                if number_of_payments is None:
-                    raise ValueError('Number of payments is required.')
-                num_payments = int(number_of_payments)
-                if num_payments < 1 or num_payments > max_payments:
-                    raise ValueError(
-                        f'Number of payments must be between 1 and {max_payments}.'
+                def projected_balance(payment_count):
+                    financed_total = LoanService.calculate_schedule_total(
+                        principal_balance=financed_balance,
+                        annual_rate_percent=annual_rate,
+                        start_date=start_date,
+                        num_payments=payment_count,
+                        frequency_days=frequency_days,
+                        interest_base=LoanService.flat_interest_base(loan),
                     )
+                    return LoanService.money(financed_total + fixed_balance)
 
-                total_amount = LoanService.calculate_schedule_total(
-                    principal_balance=priced_principal,
-                    annual_rate_percent=annual_rate,
-                    start_date=start_date,
-                    num_payments=num_payments,
-                    frequency_days=frequency_days,
-                )
-                balance_due = max(
-                    LoanService.money(total_amount - paid_total),
-                    Decimal('0.00'),
-                )
-                payment_amount = LoanService.money(balance_due / Decimal(num_payments))
+                if calculation_mode == 'number_of_payments':
+                    if number_of_payments is None:
+                        raise ValueError('Number of payments is required.')
+                    num_payments = int(number_of_payments)
+                    if num_payments < 1 or num_payments > max_payments:
+                        raise ValueError(
+                            f'Number of payments must be between 1 and {max_payments}.'
+                        )
+                    balance_due = projected_balance(num_payments)
+                    payment_amount = LoanService.money(balance_due / Decimal(num_payments))
+                else:
+                    if payment_amount is None:
+                        raise ValueError('Payment amount is required.')
+                    payment_amount = LoanService.money(payment_amount)
+                    if payment_amount <= 0:
+                        raise ValueError('Payment amount must be greater than zero.')
+                    for candidate_count in range(1, max_payments + 1):
+                        candidate_balance = projected_balance(candidate_count)
+                        if payment_amount * Decimal(candidate_count) >= candidate_balance:
+                            num_payments = candidate_count
+                            balance_due = candidate_balance
+                            break
+                    if num_payments is None or balance_due is None:
+                        minimum_payment = LoanService.money(
+                            projected_balance(max_payments) / Decimal(max_payments)
+                        )
+                        raise ValueError(
+                            f'Payment amount is too low for this schedule. '
+                            f'Use at least ${minimum_payment}.'
+                        )
+                total_amount = LoanService.money(paid_total + balance_due)
             else:
-                if payment_amount is None:
-                    raise ValueError('Payment amount is required.')
-                payment_amount = LoanService.money(payment_amount)
-                if payment_amount <= 0:
-                    raise ValueError('Payment amount must be greater than zero.')
+                formula = LoanService.get_formula_for_amount(principal) or loan.formula
+                if formula:
+                    # Reprice at the loan's own terms, as the daily calculator does.
+                    amounts = LoanService.calculate_from_pricing(
+                        principal, LoanService.loan_brokerage_percent(loan, formula)
+                    )
+                    priced_principal = amounts['total_amount']
+                    annual_rate = LoanService.loan_annual_rate(loan, formula)
+                else:
+                    priced_principal = principal
+                    annual_rate = Decimal('0.00')
 
-                for candidate_count in range(1, max_payments + 1):
-                    candidate_total = LoanService.calculate_schedule_total(
+                if calculation_mode == 'number_of_payments':
+                    if number_of_payments is None:
+                        raise ValueError('Number of payments is required.')
+                    num_payments = int(number_of_payments)
+                    if num_payments < 1 or num_payments > max_payments:
+                        raise ValueError(
+                            f'Number of payments must be between 1 and {max_payments}.'
+                        )
+                    total_amount = LoanService.calculate_schedule_total(
                         principal_balance=priced_principal,
                         annual_rate_percent=annual_rate,
                         start_date=start_date,
-                        num_payments=candidate_count,
+                        num_payments=num_payments,
                         frequency_days=frequency_days,
+                        interest_base=LoanService.flat_interest_base(loan),
                     )
-                    candidate_balance = max(
-                        LoanService.money(candidate_total - paid_total),
+                    balance_due = max(
+                        LoanService.money(total_amount - paid_total),
                         Decimal('0.00'),
                     )
-                    if payment_amount * Decimal(candidate_count) >= candidate_balance:
-                        num_payments = candidate_count
-                        total_amount = candidate_total
-                        balance_due = candidate_balance
-                        break
-
-                if num_payments is None or total_amount is None or balance_due is None:
-                    minimum_payment = LoanService.money(
-                        max(
-                            LoanService.calculate_schedule_total(
-                                principal_balance=priced_principal,
-                                annual_rate_percent=annual_rate,
-                                start_date=start_date,
-                                num_payments=max_payments,
-                                frequency_days=frequency_days,
-                            ) - paid_total,
+                    payment_amount = LoanService.money(balance_due / Decimal(num_payments))
+                else:
+                    if payment_amount is None:
+                        raise ValueError('Payment amount is required.')
+                    payment_amount = LoanService.money(payment_amount)
+                    if payment_amount <= 0:
+                        raise ValueError('Payment amount must be greater than zero.')
+                    for candidate_count in range(1, max_payments + 1):
+                        candidate_total = LoanService.calculate_schedule_total(
+                            principal_balance=priced_principal,
+                            annual_rate_percent=annual_rate,
+                            start_date=start_date,
+                            num_payments=candidate_count,
+                            frequency_days=frequency_days,
+                            interest_base=LoanService.flat_interest_base(loan),
+                        )
+                        candidate_balance = max(
+                            LoanService.money(candidate_total - paid_total),
                             Decimal('0.00'),
-                        ) / Decimal(max_payments)
-                    )
-                    raise ValueError(
-                        f'Payment amount is too low for this schedule. '
-                        f'Use at least ${minimum_payment}.'
-                    )
+                        )
+                        if payment_amount * Decimal(candidate_count) >= candidate_balance:
+                            num_payments = candidate_count
+                            total_amount = candidate_total
+                            balance_due = candidate_balance
+                            break
+                    if num_payments is None or total_amount is None or balance_due is None:
+                        minimum_payment = LoanService.money(
+                            max(
+                                LoanService.calculate_schedule_total(
+                                    principal_balance=priced_principal,
+                                    annual_rate_percent=annual_rate,
+                                    start_date=start_date,
+                                    num_payments=max_payments,
+                                    frequency_days=frequency_days,
+                                    interest_base=LoanService.flat_interest_base(loan),
+                                ) - paid_total,
+                                Decimal('0.00'),
+                            ) / Decimal(max_payments)
+                        )
+                        raise ValueError(
+                            f'Payment amount is too low for this schedule. '
+                            f'Use at least ${minimum_payment}.'
+                        )
 
         if balance_due <= 0:
             raise ValueError('This loan has no remaining balance to schedule.')
@@ -2012,11 +2976,19 @@ class LoanService:
 
         money = LoanService.money
         locked_extra_sum = Decimal('0.00')
-        for payment in loan.payments.filter(status__in=['scheduled', 'unscheduled']):
-            if LoanService.is_collection_failure_extra_payment(payment):
-                locked_extra_sum += money(payment.amount or Decimal('0.00'))
+        if replace_open_extras:
+            # Resume EFT replaces every open row, including an NSF fee row,
+            # with the amount the agent just chose. The fee stays in the balance.
+            LoanService._remember_open_collection_failure_charges(loan)
+        else:
+            for payment in loan.payments.filter(status__in=['scheduled', 'unscheduled']):
+                if LoanService.is_collection_failure_extra_payment(payment):
+                    locked_extra_sum += money(payment.amount or Decimal('0.00'))
         locked_extra_sum = money(locked_extra_sum)
-        keep_ids = LoanService._permanent_schedule_keep_ids(loan)
+        keep_ids = LoanService._permanent_schedule_keep_ids(
+            loan,
+            include_open_extras=not replace_open_extras,
+        )
         Payment.objects.filter(
             loan=loan,
             status__in=['scheduled', 'unscheduled'],
@@ -2040,9 +3012,14 @@ class LoanService:
         ]
         if not preserve_totals:
             loan.formula = formula
-            loan.fee = money((total_amount - principal) + locked_extra_sum)
-            loan.total_amount = money(total_amount + locked_extra_sum)
-            loan.balance = money(balance_due + locked_extra_sum)
+            if funded_reprice:
+                loan.fee = money(max(total_amount - principal, Decimal('0.00')))
+                loan.total_amount = money(total_amount)
+                loan.balance = money(balance_due)
+            else:
+                loan.fee = money((total_amount - principal) + locked_extra_sum)
+                loan.total_amount = money(total_amount + locked_extra_sum)
+                loan.balance = money(balance_due + locked_extra_sum)
             update_fields.extend(['formula', 'fee', 'total_amount', 'balance'])
         loan.save(update_fields=update_fields)
 
@@ -2231,7 +3208,7 @@ class LoanService:
         protected = list(LoanService._protected_in_flight_payments(loan))
         protected_ids = {p.id for p in protected}
         completed = list(
-            loan.payments.filter(status='completed').order_by(
+            loan.payments.filter(status='completed').exclude(LoanService.deferral_fee_filter()).order_by(
                 'scheduled_date', 'created_at', 'id'
             )
         )
@@ -2257,7 +3234,7 @@ class LoanService:
             Decimal('0.00'),
         )
         protected_sum = sum(
-            (money(p.amount or Decimal('0.00')) for p in protected),
+            (money(p.amount or Decimal('0.00')) for p in protected if not LoanService.is_deferral_fee_payment(p)),
             Decimal('0.00'),
         )
         reserved = money(completed_sum + protected_sum + extra_sum)
@@ -2278,9 +3255,11 @@ class LoanService:
 
         if reprice:
             if formula:
-                amounts = LoanService.calculate_from_formula(formula, principal)
+                amounts = LoanService.calculate_from_pricing(
+                    principal, LoanService.loan_brokerage_percent(loan, formula)
+                )
                 priced_principal = amounts['total_amount']
-                annual_rate = formula.annual_interest_rate
+                annual_rate = LoanService.loan_annual_rate(loan, formula)
             else:
                 priced_principal = principal
                 annual_rate = Decimal('0.00')
@@ -2300,6 +3279,7 @@ class LoanService:
                     start_date=start_date,
                     num_payments=num_payments,
                     frequency_days=frequency_days,
+                    interest_base=LoanService.flat_interest_base(loan),
                 )
             schedule_total = max(money(total_amount - reserved), Decimal('0.00'))
             installment = money(schedule_total / Decimal(num_payments)) if schedule_total else Decimal('0.00')
@@ -2337,6 +3317,7 @@ class LoanService:
                         start_date=start_date,
                         num_payments=candidate_count,
                         frequency_days=frequency_days,
+                        interest_base=LoanService.flat_interest_base(loan),
                     )
                     candidate_schedule = max(
                         money(candidate_total - reserved),
@@ -2443,7 +3424,7 @@ class LoanService:
             'proposed': proposed,
             'completed': [_row(p) for p in completed],
         }
-    
+
     @staticmethod
     @transaction.atomic
     def heal_upcoming_schedule_keeping_pending(
@@ -2559,11 +3540,11 @@ class LoanService:
         )
         plan['created_ids'] = [str(p.id) for p in created]
         return plan
-    
+
     @staticmethod
     @transaction.atomic
-    def generate_payment_schedule(loan: Loan, num_payments: int, 
-                                  payment_amount: Decimal, 
+    def generate_payment_schedule(loan: Loan, num_payments: int,
+                                  payment_amount: Decimal,
                                   start_date,
                                   frequency_days: int = 14,
                                   schedule_total: Decimal = None,
@@ -2591,20 +3572,22 @@ class LoanService:
                 loan=loan,
                 amount=amt,
                 type='scheduled',
-                status='scheduled',
+                status=LoanService.open_installment_status(loan),
                 **date_fields,
             )
             payments.append(payment)
-        
+
         return payments
 
     @staticmethod
-    def rebalance_open_schedule_to_total(loan: Loan, *, protect_payment_id=None) -> None:
+    def rebalance_open_schedule_to_total(loan: Loan, *, protect_payment_id=None) -> str | None:
         """Keep open installments aligned with loan.total_amount after a manual edit.
 
-        Overschedule (e.g. balloon one payment without lowering the rest) causes
-        multiple trailing Balance After $0 rows. Reduce/remove later scheduled
-        installments; never touch pending/in-flight or deferral-fee rows.
+        Raising one payment shrinks later scheduled installments so the schedule
+        does not run past the balance. Lowering one payment puts the difference
+        on the last later installment. If that payment is already the last one,
+        the difference is scheduled as a new installment. Pending collections
+        and fee rows are left as they are.
         """
         money = LoanService.money
         payments = list(
@@ -2613,43 +3596,92 @@ class LoanService:
             )
         )
         completed_sum = sum(
-            (money(p.amount or Decimal('0.00')) for p in payments if p.status == 'completed'),
+            (money(p.amount or Decimal('0.00')) for p in payments if p.status == 'completed' and not LoanService.is_deferral_fee_payment(p)),
             Decimal('0.00'),
         )
         target_open = money((loan.total_amount or Decimal('0.00')) - completed_sum)
         if target_open < 0:
             target_open = Decimal('0.00')
 
+        open_statuses = ['scheduled', 'pending']
+        if LoanService.open_installment_status(loan) == 'unscheduled':
+            open_statuses.append('unscheduled')
         open_payments = [
-            p for p in payments if p.status in ('scheduled', 'pending')
+            p for p in payments if p.status in open_statuses and not LoanService.is_deferral_fee_payment(p)
         ]
         open_sum = sum(
             (money(p.amount or Decimal('0.00')) for p in open_payments),
             Decimal('0.00'),
         )
         delta = money(open_sum - target_open)
-        # Only correct overshoot (ballooned installment / leftover stubs).
-        # Underschedule is left alone — staff use Adjust Schedule to rebuild.
-        if delta <= 0:
-            return
+        if delta == 0:
+            return None
 
-        for payment in reversed(open_payments):
-            if delta <= 0:
-                break
-            if protect_payment_id and payment.id == protect_payment_id:
+        if delta > 0:
+            for payment in reversed(open_payments):
+                if delta <= 0:
+                    break
+                if protect_payment_id and payment.id == protect_payment_id:
+                    continue
+                if payment.status not in ('scheduled', 'unscheduled'):
+                    continue
+                if payment.status == 'unscheduled' and 'unscheduled' not in open_statuses:
+                    continue
+                if LoanService.is_non_installment_fee_payment(payment):
+                    continue
+                amount = money(payment.amount or Decimal('0.00'))
+                if amount <= delta:
+                    delta = money(delta - amount)
+                    payment.delete()
+                else:
+                    payment.amount = money(amount - delta)
+                    payment.save(update_fields=['amount'])
+                    delta = Decimal('0.00')
+            return None
+
+        shortfall = money(-delta)
+        edited_index = None
+        if protect_payment_id:
+            for index, payment in enumerate(open_payments):
+                if payment.id == protect_payment_id:
+                    edited_index = index
+                    break
+        host = None
+        for index, payment in reversed(list(enumerate(open_payments))):
+            if edited_index is not None and index <= edited_index:
                 continue
-            if payment.status != 'scheduled':
+            if payment.status not in ('scheduled', 'unscheduled'):
+                continue
+            if payment.status == 'unscheduled' and 'unscheduled' not in open_statuses:
                 continue
             if LoanService.is_non_installment_fee_payment(payment):
                 continue
-            amount = money(payment.amount or Decimal('0.00'))
-            if amount <= delta:
-                delta = money(delta - amount)
-                payment.delete()
-            else:
-                payment.amount = money(amount - delta)
-                payment.save(update_fields=['amount'])
-                delta = Decimal('0.00')
+            host = payment
+            break
+        if host is not None:
+            host.amount = money((host.amount or Decimal('0.00')) + shortfall)
+            host.save(update_fields=['amount'])
+            return f'remaining ${shortfall} added to the last installment'
+
+        anchor = None
+        for payment in reversed(payments):
+            if payment.scheduled_date:
+                anchor = payment.scheduled_date
+                break
+        frequency_days = LoanService._schedule_frequency_days(loan)
+        start = timezone.localdate()
+        if anchor is not None:
+            start = anchor + timedelta(days=frequency_days)
+            if start < timezone.localdate():
+                start = timezone.localdate()
+        Payment.objects.create(
+            loan=loan,
+            amount=shortfall,
+            type='scheduled',
+            status=LoanService.open_installment_status(loan),
+            **business_calendar.payment_date_fields(start),
+        )
+        return f'remaining ${shortfall} scheduled as a new installment'
 
     @staticmethod
     def _assert_future_scheduled_installment(payment: Payment, *, action: str) -> None:
@@ -2661,7 +3693,10 @@ class LoanService:
             )
         if payment.status in ('completed', 'cancelled'):
             raise ValueError(f'Paid installments cannot be {action}.')
-        if payment.status != 'scheduled':
+        editable_statuses = ['scheduled']
+        if LoanService.open_installment_status(payment.loan) == 'unscheduled':
+            editable_statuses.append('unscheduled')
+        if payment.status not in editable_statuses:
             raise ValueError(f'Only scheduled installments can be {action}.')
         if payment.scheduled_date and payment.scheduled_date < timezone.localdate():
             raise ValueError('Past-due installments cannot be updated.')
@@ -2691,6 +3726,8 @@ class LoanService:
         ]:
             raise ValueError(f'Cannot edit payments for loan in status: {loan.status}')
 
+        if LoanService.is_deferral_fee_payment(payment):
+            raise ValueError('Deferral fees cannot be edited as loan installments.')
         LoanService._assert_future_scheduled_installment(payment, action='edited')
 
         if payment.collection_attempts.filter(status__in=['processing', 'completed']).exists():
@@ -2719,20 +3756,24 @@ class LoanService:
             if amount != payment.amount:
                 payment.amount = amount
                 update_fields.append('amount')
-                amount_changed = True
+            # Saving the amount again still has to place a remainder left by
+            # an earlier edit. A date-only save does not send an amount.
+            amount_changed = True
 
-        if not update_fields:
-            return payment
+        if update_fields:
+            payment._suppress_payment_activity = True
+            payment.save(update_fields=list(dict.fromkeys(update_fields)))
 
-        payment._suppress_payment_activity = True
-        payment.save(update_fields=list(dict.fromkeys(update_fields)))
-
+        placed = None
         if amount_changed:
-            LoanService.rebalance_open_schedule_to_total(
+            placed = LoanService.rebalance_open_schedule_to_total(
                 loan,
                 protect_payment_id=payment.id,
             )
             payment.refresh_from_db()
+
+        if not update_fields and not placed:
+            return payment
 
         from activity.services import actor_label, log_staff_action
 
@@ -2750,6 +3791,8 @@ class LoanService:
             changes.append(date_note)
         if 'amount' in update_fields:
             changes.append(f'amount ${previous_amount} → ${payment.amount}')
+        if placed:
+            changes.append(placed)
         detail = f'Schedule installment updated by {actor}: {", ".join(changes)}.'
         try:
             customer = Customer.objects.get(pk=loan.customer_id)
@@ -2782,6 +3825,35 @@ class LoanService:
     COLLECTION_FAILURE_RECOVERY_NOTE = 'Failed collection recovery'
     COLLECTION_FAILURE_INTEREST_NOTE = 'Collection failure daily interest'
     COLLECTION_FAILURE_ID_RE = re.compile(r'Collection failure id:\s*([0-9a-fA-F-]{36})')
+    # Part of an original installment that carries NSF fee + extension interest.
+    # Recorded so a rebuild can take it back out instead of filling it twice.
+    NSF_FILL_NOTE = 'NSF fill: $'
+    NSF_FILL_RE = re.compile(r'^NSF fill: \$(\d+(?:\.\d+)?) for collection \S+$')
+
+    @staticmethod
+    def recorded_nsf_fill(payment: Payment) -> Decimal:
+        total = Decimal('0.00')
+        for line in (payment.notes or '').splitlines():
+            match = LoanService.NSF_FILL_RE.match(line.strip())
+            if match:
+                total += Decimal(match.group(1))
+        return LoanService.money(total)
+
+    @staticmethod
+    def _without_nsf_fill_notes(notes: str) -> str:
+        return '\n'.join(
+            line for line in (notes or '').splitlines()
+            if not LoanService.NSF_FILL_RE.match(line.strip())
+        ).strip()
+
+    @staticmethod
+    def _record_nsf_fill(payment: Payment, addition: Decimal, collection_id: str) -> None:
+        line = f'{LoanService.NSF_FILL_NOTE}{LoanService.money(addition)} for collection {collection_id}'
+        payment.notes = f'{(payment.notes or "").strip()}\n{line}'.strip()
+
+    @staticmethod
+    def deferral_fee_filter():
+        return models.Q(amount=LoanService.DEFERRAL_FEE_AMOUNT, notes__startswith='Deferral fee')
 
     @staticmethod
     def is_deferral_fee_payment(payment: Payment) -> bool:
@@ -2815,14 +3887,52 @@ class LoanService:
         )
 
     @staticmethod
-    def _permanent_schedule_keep_ids(loan: Loan) -> set:
+    def _permanent_schedule_keep_ids(loan: Loan, *, include_open_extras: bool = True) -> set:
         keep = set()
         for payment in loan.payments.exclude(status='cancelled'):
-            if payment.status in ('failed', 'nsf'):
+            if LoanService.is_deferral_fee_payment(payment) or payment.status in ('failed', 'nsf'):
                 keep.add(payment.id)
-            elif LoanService.is_collection_failure_extra_payment(payment):
+            elif include_open_extras and LoanService.is_collection_failure_extra_payment(payment):
                 keep.add(payment.id)
         return keep
+
+    @staticmethod
+    def _remember_open_collection_failure_charges(loan: Loan) -> None:
+        """Keep an already-applied NSF fee on the loan when its schedule row is replaced.
+
+        The fee is already inside the balance. Recording the charge stops a later
+        heal from adding that $50 again after Resume EFT deletes the open row.
+        """
+        from .models import LoanCharge
+
+        open_rows = loan.payments.filter(status__in=('scheduled', 'unscheduled'))
+        for payment in open_rows:
+            if not LoanService.is_collection_failure_extra_payment(payment):
+                continue
+            fee = LoanService.collection_failure_nsf_fee_amount(payment)
+            if fee <= 0 and LoanService.is_collection_failure_fee_payment(payment):
+                fee = LoanService.money(LoanService.collection_failure_fee_amount(loan))
+            if fee <= 0:
+                continue
+            for collection_id in LoanService._collection_failure_ids_from_payment(payment):
+                collection = loan.collection_payments.filter(pk=collection_id).first()
+                if collection is None:
+                    continue
+                if collection.returned_at:
+                    effective_date = timezone.localtime(collection.returned_at).date()
+                else:
+                    effective_date = payment.scheduled_date or timezone.localdate()
+                LoanCharge.objects.get_or_create(
+                    loan=loan,
+                    source_key=f'fee:{collection_id}',
+                    defaults={
+                        'kind': 'nsf',
+                        'amount': fee,
+                        'effective_date': effective_date,
+                        'collection': collection,
+                        'description': collection.failure_reason or 'NSF fee',
+                    },
+                )
 
     @staticmethod
     def collection_failure_interest_amount(payment: Payment) -> Decimal:
@@ -2855,6 +3965,47 @@ class LoanService:
             ~models.Q(status='cancelled')
             | models.Q(status='cancelled', notes__contains=LoanService.ARCHIVED_FAILURE_FEE_MARKER)
         )
+
+    @staticmethod
+    def recorded_collection_failure_charges(loan: Loan) -> list[dict]:
+        """Read posted charge metadata once per failure, even across split buckets.
+
+        Recovery installments repeat these notes; their amounts are collection
+        instructions and must not be counted as new charges.
+        """
+        charges = {}
+        for payment in loan.payments.exclude(status='cancelled').order_by('created_at', 'id'):
+            current_id = None
+            for line in (payment.notes or '').splitlines():
+                match = LoanService.COLLECTION_FAILURE_ID_RE.fullmatch(line.strip())
+                if match:
+                    current_id = match.group(1)
+                    charges.setdefault(current_id, {
+                        'collection_id': current_id, 'payment_id': None,
+                        'nsf_fee': Decimal('0.00'), 'extension_interest': Decimal('0.00'),
+                    })
+                elif current_id:
+                    for prefix, field in (('NSF fee: $', 'nsf_fee'),
+                                          ('Extension interest: $', 'extension_interest')):
+                        if line.startswith(prefix):
+                            try:
+                                value = Decimal(line[len(prefix):])
+                                if value.is_finite() and value >= 0:
+                                    charges[current_id][field] = LoanService.money(value)
+                            except ArithmeticError:
+                                pass
+        for charge in loan.charges.filter(kind='nsf', collection__isnull=False):
+            key = str(charge.collection_id)
+            item = charges.setdefault(key, {
+                'collection_id': key, 'payment_id': None,
+                'nsf_fee': charge.amount, 'extension_interest': Decimal('0.00'),
+            })
+            item['nsf_fee'] = charge.amount
+        for collection in loan.collection_payments.filter(id__in=charges):
+            charges[str(collection.id)]['payment_id'] = (
+                str(collection.payment_id) if collection.payment_id else None
+            )
+        return list(charges.values())
 
     @staticmethod
     def _failed_payment_interest_section(loan: Loan, planned_interest: Decimal) -> dict:
@@ -2921,7 +4072,7 @@ class LoanService:
         originals = [
             payment
             for payment in payments
-            if payment.status == 'scheduled'
+            if payment.status in ('scheduled', 'unscheduled')
             and not LoanService.is_non_installment_fee_payment(payment)
         ]
         for payment in reversed(originals):
@@ -2944,7 +4095,7 @@ class LoanService:
             return Decimal('0.00')
         space = Decimal('0.00')
         for payment in payments:
-            if payment.status != 'scheduled':
+            if payment.status not in ('scheduled', 'unscheduled'):
                 continue
             if LoanService.is_non_installment_fee_payment(payment):
                 continue
@@ -2998,9 +4149,11 @@ class LoanService:
             amount=remaining,
             cap=cap,
         )
-        for payment, new_amount, _addition in original_updates:
+        fill_collection = (LoanService.COLLECTION_FAILURE_ID_RE.search(failure_note or '') or [None, 'unknown'])[1]
+        for payment, new_amount, addition in original_updates:
             payment.amount = new_amount
-            payment.save(update_fields=['amount'])
+            LoanService._record_nsf_fill(payment, addition, fill_collection)
+            payment.save(update_fields=['amount', 'notes'])
         if remaining <= 0:
             return original_updates[-1][0] if original_updates else None
 
@@ -3085,6 +4238,14 @@ class LoanService:
             for payment in generated_payments
             if LoanService.is_collection_failure_interest_payment(payment)
         ]
+        recovery_payments = [
+            payment
+            for payment in generated_payments
+            if LoanService.is_collection_failure_recovery_payment(payment)
+        ]
+        has_duplicate_recovery_dates = len(
+            {payment.scheduled_date for payment in recovery_payments}
+        ) < len(recovery_payments)
 
         collection_ids = set()
         interest_by_collection_id: dict[str, Decimal] = {}
@@ -3131,6 +4292,8 @@ class LoanService:
         bucket_date = recovery_date + timedelta(days=frequency_days)
         cap = Decimal('0.00')
         for collection in collections:
+            if collection.payment and LoanService.is_deferral_fee_payment(collection.payment):
+                continue
             amount = money(collection.payment.amount if collection.payment else collection.amount)
             cap = max(cap, amount)
         if cap <= 0:
@@ -3152,10 +4315,13 @@ class LoanService:
         )
         if (
             not legacy_interest_payments
+            and not has_duplicate_recovery_dates
             and not has_over_cap_fee_bucket
             and not has_missing_generated_rows
             and not has_underfilled_original
         ):
+            if not dry_run:
+                LoanService.repack_open_installments(loan)
             return {
                 'loan_id': str(loan.id),
                 'dry_run': dry_run,
@@ -3185,15 +4351,28 @@ class LoanService:
             }
 
         proposed = []
+        extra_entries = []
         bucket_amount = Decimal('0.00')
         current_bucket_date = bucket_date
         bucket_notes: list[str] = []
-        simulated_balance = money(loan.balance or Decimal('0.00'))
+        bearing = LoanService.interest_bearing_balance(loan)
         original_amounts_before = {
             payment.id: payment.amount
             for payment in non_generated_payments
         }
+        original_notes_before = {
+            payment.id: payment.notes
+            for payment in non_generated_payments
+        }
         original_amount_updates = {}
+        # Re-plan earlier NSF fills from each installment's own amount; filling
+        # an already-filled amount again collected the fee twice.
+        for payment in non_generated_payments:
+            filled = LoanService.recorded_nsf_fill(payment)
+            if filled > 0:
+                payment.amount = money(max((payment.amount or Decimal('0.00')) - filled, Decimal('0.00')))
+                payment.notes = LoanService._without_nsf_fill_notes(payment.notes)
+                original_amount_updates[payment.id] = payment
 
         def flush_bucket():
             nonlocal bucket_amount, current_bucket_date, bucket_notes
@@ -3215,6 +4394,8 @@ class LoanService:
             current_bucket_date = current_bucket_date + timedelta(days=frequency_days)
 
         for collection in collections:
+            if collection.payment and LoanService.is_deferral_fee_payment(collection.payment):
+                continue
             collection_id = str(collection.id)
             reason = (
                 collection.failure_reason
@@ -3237,6 +4418,7 @@ class LoanService:
                     ),
                     'kind': 'recovery',
                 })
+                recovery_date = recovery_date + timedelta(days=frequency_days)
 
             stored_interest = collection_id in interest_by_collection_id
             if stored_interest:
@@ -3244,19 +4426,19 @@ class LoanService:
             else:
                 interest = LoanService._period_interest_for_balance(
                     loan,
-                    outstanding=simulated_balance,
+                    outstanding=bearing,
                     days=frequency_days * 2,
                 )
             nsf_fee_amount = LoanService.collection_failure_fee_amount(loan)
             extra = money(nsf_fee_amount + interest)
-            simulated_balance = money(simulated_balance + extra)
             remaining, fill_updates = LoanService._collection_failure_original_fill_plan(
                 non_generated_payments,
                 amount=extra,
                 cap=cap,
             )
-            for payment, new_amount, _addition in fill_updates:
+            for payment, new_amount, addition in fill_updates:
                 payment.amount = new_amount
+                LoanService._record_nsf_fill(payment, addition, collection_id)
                 original_amount_updates[payment.id] = payment
             note = (
                 f'Collection failure id: {collection_id}\n'
@@ -3264,6 +4446,10 @@ class LoanService:
                 f'NSF fee: ${nsf_fee_amount}\n'
                 f'Extension interest: ${interest}'
             )
+            extra_entries.append((remaining, note))
+
+        current_bucket_date = recovery_date
+        for remaining, note in extra_entries:
             while remaining > 0:
                 if cap <= 0:
                     addition = remaining
@@ -3292,7 +4478,7 @@ class LoanService:
             (
                 money(payment.amount or Decimal('0.00'))
                 for payment in non_generated_payments
-                if payment.status == 'completed'
+                if payment.status == 'completed' and not LoanService.is_deferral_fee_payment(payment)
             ),
             Decimal('0.00'),
         )
@@ -3300,7 +4486,7 @@ class LoanService:
             (
                 money(payment.amount or Decimal('0.00'))
                 for payment in non_generated_payments
-                if payment.status not in ('completed', 'cancelled', 'failed', 'nsf')
+                if payment.status not in ('completed', 'cancelled', 'failed', 'nsf') and not LoanService.is_deferral_fee_payment(payment)
             ),
             Decimal('0.00'),
         )
@@ -3339,10 +4525,13 @@ class LoanService:
         if dry_run or not collections:
             for payment in non_generated_payments:
                 payment.amount = original_amounts_before[payment.id]
+                payment.notes = original_notes_before[payment.id]
+            if not dry_run:
+                LoanService.repack_open_installments(loan)
             return plan
 
         for payment in original_amount_updates.values():
-            payment.save(update_fields=['amount'])
+            payment.save(update_fields=['amount', 'notes'])
         for payment in generated_payments:
             payment.delete()
         for row in proposed:
@@ -3360,8 +4549,9 @@ class LoanService:
         loan.total_amount = total_after
         loan.fee = fee_after
         loan.save(update_fields=['balance', 'total_amount', 'fee', 'updated_at'])
-        if loan.status == 'stopped':
+        if loan.status == 'stopped' or loan.collection_mode == 'interac':
             loan.unschedule_remaining_payments()
+        LoanService.repack_open_installments(loan)
         return plan
 
     @staticmethod
@@ -3417,25 +4607,33 @@ class LoanService:
         """
         if frequency_days <= 0:
             return Decimal('0.00')
+        if LoanService.uses_initial_balance_interest(loan):
+            # Flat-interest loans: the true-up adds X-based interest for the
+            # days the schedule actually grows by, so nothing is estimated here.
+            return Decimal('0.00')
 
         money = LoanService.money
         formula = getattr(loan, 'formula', None)
-        outstanding = money(loan.balance or Decimal('0.00'))
-
-        if formula is not None:
-            annual_rate = formula.annual_interest_rate or Decimal('0.00')
-            if annual_rate > 0 and outstanding > 0:
-                daily_rate = annual_rate / Decimal('100') / Decimal('365')
-                return money(outstanding * daily_rate * Decimal(frequency_days))
+        # Same rate and base as the daily-interest calculator: the loan's own
+        # pricing (falling back to its formula) on cash principal + brokerage.
+        annual_rate = LoanService.loan_annual_rate(loan)
+        if annual_rate > 0:
+            outstanding = LoanService.interest_bearing_balance(loan)
+            if outstanding <= 0:
+                return Decimal('0.00')
+            daily_rate = annual_rate / Decimal('100') / Decimal('365')
+            return money(outstanding * daily_rate * Decimal(frequency_days))
 
         principal = loan.principal or Decimal('0.00')
-        brokerage = Decimal('0.00')
-        if formula is not None and principal:
-            brokerage = money(principal * formula.brokerage_percent / Decimal('100'))
+        brokerage_percent = loan.pricing_brokerage_percent
+        if brokerage_percent is None:
+            brokerage_percent = getattr(formula, 'brokerage_percent', None) or Decimal('0.00')
+        # Brokerage is a financed fee, never interest.
+        brokerage = money(principal * brokerage_percent / Decimal('100')) if principal else Decimal('0.00')
 
         deferral_fee_total = Decimal('0.00')
         for payment in loan.payments.all():
-            if LoanService.is_non_installment_fee_payment(payment):
+            if LoanService.is_non_installment_fee_payment(payment) and not LoanService.is_deferral_fee_payment(payment):
                 deferral_fee_total += money(payment.amount or Decimal('0.00'))
 
         planned_interest = money(
@@ -3466,6 +4664,37 @@ class LoanService:
         return money(daily_interest * Decimal(frequency_days))
 
     @staticmethod
+    def flat_interest_base(loan: Loan):
+        """X for flat-interest loans; None keeps the legacy remaining-balance estimate."""
+        return LoanService.initial_interest_base(loan) if LoanService.uses_initial_balance_interest(loan) else None
+
+    @staticmethod
+    def uses_initial_balance_interest(loan: Loan) -> bool:
+        return getattr(loan, 'interest_method', None) == Loan.INTEREST_INITIAL_BALANCE
+
+    @staticmethod
+    def initial_interest_base(loan: Loan) -> Decimal:
+        """X: principal plus the financed brokerage it was priced with."""
+        money = LoanService.money
+        principal = loan.principal or Decimal('0.00')
+        return money(principal + money(principal * LoanService.loan_brokerage_percent(loan) / Decimal('100')))
+
+    @staticmethod
+    def loan_annual_rate(loan: Loan, formula=None) -> Decimal:
+        """Annual interest % the loan was priced at (formula rate only as fallback)."""
+        if loan.pricing_interest_percent is not None:
+            return loan.pricing_interest_percent
+        formula = formula or getattr(loan, 'formula', None)
+        return (getattr(formula, 'annual_interest_rate', None) or Decimal('0.00')) if formula else Decimal('0.00')
+
+    @staticmethod
+    def loan_brokerage_percent(loan: Loan, formula=None) -> Decimal:
+        if loan.pricing_brokerage_percent is not None:
+            return loan.pricing_brokerage_percent
+        formula = formula or getattr(loan, 'formula', None)
+        return getattr(formula, 'brokerage_percent', None) or Decimal('0.00')
+
+    @staticmethod
     def _period_interest_for_balance(
         loan: Loan,
         *,
@@ -3475,12 +4704,7 @@ class LoanService:
         if days <= 0:
             return Decimal('0.00')
         money = LoanService.money
-        formula = getattr(loan, 'formula', None)
-        annual_rate = (
-            formula.annual_interest_rate
-            if formula is not None
-            else Decimal('0.00')
-        )
+        annual_rate = LoanService.loan_annual_rate(loan)
         if annual_rate <= 0 or outstanding <= 0:
             return Decimal('0.00')
         daily_rate = annual_rate / Decimal('100') / Decimal('365')
@@ -3494,7 +4718,7 @@ class LoanService:
         The fee is always created as a normal scheduled Payment on the original
         date; staff can mark that fee paid later (Interac / manual). Daily
         interest for the extra period is added to the deferred installment and
-        loan totals so the open schedule stays aligned with ``total_amount``.
+        loan totals; the separate fee never enters the loan balance.
         """
         # Avoid select_related on nullable FKs under FOR UPDATE (Postgres rejects outer joins).
         payment = Payment.objects.select_for_update().select_related('loan').get(
@@ -3513,6 +4737,8 @@ class LoanService:
             raise ValueError(f'Cannot defer payments for loan in status: {loan.status}')
 
         LoanService._assert_future_scheduled_installment(payment, action='deferred')
+        if payment.status != 'scheduled':
+            raise ValueError('Only scheduled installments can be deferred.')
 
         if LoanService.is_deferral_fee_payment(payment):
             raise ValueError('Deferral fee payments cannot be deferred again.')
@@ -3527,15 +4753,15 @@ class LoanService:
         frequency_days = LoanService._schedule_frequency_days(loan)
         fee_amount = LoanService.money(LoanService.DEFERRAL_FEE_AMOUNT)
         extra_interest = LoanService._deferral_extra_interest(loan, frequency_days)
-        total_delta = LoanService.money(fee_amount + extra_interest)
+        total_delta = extra_interest
 
-        last_other_date = (
-            loan.payments.exclude(pk=payment.pk)
-            .order_by('-scheduled_date', '-created_at')
-            .values_list('scheduled_date', flat=True)
-            .first()
+        # Include the selected installment: deferring the last row must also extend it.
+        last_date = max(
+            (row.scheduled_date for row in loan.payments.exclude(status='cancelled')
+             if not LoanService.is_non_installment_fee_payment(row)),
+            default=previous_date,
         )
-        end_unadjusted = (last_other_date or previous_date) + timedelta(days=frequency_days)
+        end_unadjusted = max(last_date, previous_date) + timedelta(days=frequency_days)
         date_fields = business_calendar.payment_date_fields(end_unadjusted)
         end_date = date_fields['scheduled_date']
         payment.original_date = date_fields['original_date']
@@ -3570,6 +4796,13 @@ class LoanService:
             scheduled_date=previous_date,
             notes=LoanService.DEFERRAL_FEE_NOTE,
             created_by=user if getattr(user, 'is_authenticated', False) else None,
+        )
+        from .models import LoanCharge
+        LoanCharge.objects.get_or_create(
+            loan=loan, source_key=f'deferral:{fee_payment.id}',
+            defaults={'kind': 'administrative', 'amount': fee_amount,
+                      'effective_date': timezone.localdate(), 'payment': fee_payment,
+                      'description': 'Payment deferral fee'},
         )
 
         from activity.services import actor_label, log_staff_action
@@ -3638,6 +4871,8 @@ class LoanService:
         ).get(pk=collection.pk)
         loan = Loan.objects.select_for_update().get(pk=collection.loan_id)
         failed_payment = collection.payment
+        if failed_payment and LoanService.is_deferral_fee_payment(failed_payment):
+            return None
         fee_amount = LoanService.collection_failure_fee_amount(loan)
         collection_id = str(collection.id)
 
@@ -3645,6 +4880,20 @@ class LoanService:
             notes__startswith=LoanService.COLLECTION_FAILURE_FEE_NOTE,
             notes__contains=f'Collection failure id: {collection_id}',
         ).order_by('scheduled_date', 'created_at', 'id').first()
+        from .models import LoanCharge
+        if collection.returned_at:
+            historical_fee = next((charge['nsf_fee'] for charge in
+                                   LoanService.recorded_collection_failure_charges(loan)
+                                   if charge['collection_id'] == collection_id), fee_amount)
+            LoanCharge.objects.get_or_create(
+                loan=loan, source_key=f'fee:{collection.id}',
+                defaults={
+                    'kind': 'nsf', 'amount': historical_fee,
+                    'effective_date': timezone.localtime(collection.returned_at).date(),
+                    'collection': collection,
+                    'description': reason or collection.failure_reason or 'NSF fee',
+                },
+            )
         if existing_fee:
             return existing_fee
 
@@ -3733,16 +4982,30 @@ class LoanService:
         from .collection_policy import should_enter_collections, should_stop_collections
 
         failure_reason = reason or collection.failure_reason
-        if (loan.collections_recovered_at is not None
-                and collection.initiated_at <= loan.collections_recovered_at):
-            # Preserve the financial return, without undoing a later agreement.
+        historical_attempt = (
+            loan.collections_recovered_at is not None
+            and collection.initiated_at <= loan.collections_recovered_at
+        )
+        if historical_attempt:
+            # Keep the returned funds/fees, but do not undo a later agreement.
             return fee_payment
         if loan.status == 'stopped' or should_stop_collections(loan, failure_reason):
             loan.mark_stopped(notes=f'Collections stopped: {failure_reason or "missed collections"}')
         elif loan.status == 'active' and should_enter_collections(loan, failure_reason):
             loan.mark_defaulted(notes=f'In collections: {failure_reason or "missed payment"}')
 
-        return fee_payment
+        # Rebuild all generated NSF recovery/fee rows together so multiple
+        # missed payments append sequentially instead of sharing the same date.
+        LoanService.rebuild_collection_failure_schedule(loan, dry_run=False)
+        return (
+            loan.payments.filter(
+                notes__startswith=LoanService.COLLECTION_FAILURE_FEE_NOTE,
+                notes__contains=f'Collection failure id: {collection_id}',
+            )
+            .order_by('scheduled_date', 'created_at', 'id')
+            .last()
+            or fee_payment
+        )
 
     @staticmethod
     def _applied_collection_failure_ids(loan: Loan) -> set[str]:
@@ -3754,7 +5017,8 @@ class LoanService:
     @staticmethod
     def _applied_collection_failure_fee_ids(loan: Loan) -> set[str]:
         """Collection ids that already have an NSF extra row, not just recovery."""
-        ids = set()
+        ids = {str(value) for value in loan.charges.filter(kind='nsf', collection__isnull=False)
+               .values_list('collection_id', flat=True)}
         for payment in LoanService.collection_fee_history_payments(loan):
             if not LoanService.is_collection_failure_extra_payment(payment):
                 continue
@@ -3780,8 +5044,12 @@ class LoanService:
     @staticmethod
     def loan_needs_collection_failure_fee_heal(loan: Loan) -> bool:
         """True when NSF/failed history is missing the $50 extra application."""
+        if loan.status == 'paid_off':
+            return False
         fee_ids = LoanService._applied_collection_failure_fee_ids(loan)
         for collection in loan.collection_payments.all():
+            if collection.payment and LoanService.is_deferral_fee_payment(collection.payment):
+                continue
             if collection.status == 'cancelled':
                 continue
             if str(collection.id) in fee_ids:
@@ -3793,6 +5061,8 @@ class LoanService:
                 return True
         unlinked_missed = 0
         for payment in loan.payments.exclude(status='cancelled'):
+            if LoanService.is_deferral_fee_payment(payment):
+                continue
             if payment.status not in ('failed', 'nsf'):
                 continue
             if payment.collection_attempts.exists():
@@ -3805,14 +5075,19 @@ class LoanService:
         """Apply missing NSF extras for each loan that still needs them."""
         healed = 0
         for loan in loans:
+            if loan.status == 'paid_off':
+                continue
             try:
                 if not LoanService.loan_needs_collection_failure_fee_heal(loan):
+                    LoanService.repack_open_installments(loan)
                     continue
                 if LoanService.apply_missing_collection_failure_fees(
                     loan,
                     create_missing_collections=True,
                 ):
                     healed += 1
+                else:
+                    LoanService.repack_open_installments(loan)
             except Exception:
                 logger.exception(
                     "Unable to apply missing NSF extras for loan %s",
@@ -3828,7 +5103,7 @@ class LoanService:
         covered = LoanService._unlinked_nsf_extra_count(loan)
         for payment in loan.payments.filter(
             status__in=['failed', 'nsf']
-        ).order_by('scheduled_date', 'created_at', 'id'):
+        ).exclude(LoanService.deferral_fee_filter()).order_by('scheduled_date', 'created_at', 'id'):
             if payment.collection_attempts.exists():
                 continue
             if skipped_covered < covered:
@@ -3862,7 +5137,7 @@ class LoanService:
 
         for payment in loan.payments.filter(
             status__in=['failed', 'nsf']
-        ).order_by('scheduled_date', 'created_at', 'id'):
+        ).exclude(LoanService.deferral_fee_filter()).order_by('scheduled_date', 'created_at', 'id'):
             processing = payment.collection_attempts.filter(
                 status='processing',
             ).order_by('initiated_at', 'created_at', 'id').first()
@@ -3898,6 +5173,8 @@ class LoanService:
             )
         )
         for collection in collections:
+            if collection.payment and LoanService.is_deferral_fee_payment(collection.payment):
+                continue
             if str(collection.id) in fee_ids:
                 continue
             LoanService.apply_collection_failure_fee(
@@ -3952,7 +5229,7 @@ class LoanService:
             'failure_reason',
             'reference',
         ])
-        loan.apply_payment(payment.amount, user=user)
+        # A deferral fee is a separate receipt, never a loan repayment.
 
         from activity.services import actor_label, log_staff_action
 

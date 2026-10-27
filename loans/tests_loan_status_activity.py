@@ -12,7 +12,7 @@ from loans.services import LoanService
 
 class LoanStatusActivityActorTests(APITestCase):
     def setUp(self):
-        lender = Lender.objects.create(name="Regression tests", slug="regression-tests")
+        lender = Lender.objects.create(name='Status activity', slug='status-activity')
         self.approver = User.objects.create_user(
             lender=lender,
             email="arki@example.com",
@@ -87,6 +87,8 @@ class LoanStatusActivityActorTests(APITestCase):
         self.assertEqual(row.created_by, str(self.other_staff.id))
         self.assertEqual(row.metadata.get("actor"), "Other Agent")
         self.assertIn("by Other Agent", row.description)
+        self.assertIn("Reason: Staff stopped collections", row.description)
+        self.assertEqual(row.metadata.get("reason"), "Staff stopped collections")
         self.assertNotIn("Arki", row.description)
 
     def test_reactivate_is_not_logged_as_loan_funded(self):

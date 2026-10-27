@@ -662,7 +662,7 @@ class CollectionExportTests(APITestCase):
             extra_count,
         )
 
-    def test_status_summary_defaulted_counts_failed_collection_payments(self):
+    def test_status_summary_defaulted_matches_filtered_loan_count(self):
         inside = timezone.make_aware(datetime(2026, 8, 10, 12, 0))
         self._add_returned_collection(
             amount="176.61",
@@ -687,7 +687,7 @@ class CollectionExportTests(APITestCase):
             {"date_from": "2026-08-01", "date_to": "2026-08-31"},
         )
         self.assertEqual(summary.status_code, 200, summary.data)
-        self.assertEqual(summary.data["defaulted"], 2)
+        self.assertEqual(summary.data["defaulted"], 0)
         self.assertEqual(summary.data["active"], 0)
 
         listed = self.client.get(
@@ -2010,7 +2010,7 @@ class ZumRailsWorkflowTests(APITestCase):
         self.assertEqual(third.scheduled_date, third_date)
         self.assertEqual(first.scheduled_date, third_date + timedelta(days=14))
         self.assertEqual(first.amount, Decimal("100.00") + expected_interest)
-        delta = Decimal("35.00") + expected_interest
+        delta = expected_interest
         self.assertEqual(self.loan.balance, original_balance + delta)
         self.assertEqual(self.loan.total_amount, original_total + delta)
 
@@ -2044,7 +2044,7 @@ class ZumRailsWorkflowTests(APITestCase):
         self.loan.refresh_from_db()
         self.assertEqual(fee.status, "completed")
         self.assertEqual(fee.type, "etransfer")
-        self.assertEqual(self.loan.balance, balance_after_defer - Decimal("35.00"))
+        self.assertEqual(self.loan.balance, balance_after_defer)
 
     def test_mark_paid_rejects_non_deferral_fee(self):
         payment = Payment.objects.create(
@@ -3710,6 +3710,33 @@ class PaymentScheduleIntegrityTests(APITestCase):
         data = CustomerLoanPaymentSerializer(rows, many=True).data
         return {row["id"]: Decimal(str(row["balance_after"])) for row in data}
 
+    def test_nsf_charges_do_not_rewrite_prior_balances_or_get_waived_as_interest(self):
+        self.formula.brokerage_percent = Decimal('116.00')
+        self.formula.save()
+        self.loan.fee = Decimal('580.00')
+        self.loan.total_amount = Decimal('1080.00')
+        self.loan.balance = Decimal('900.00')
+        self.loan.save()
+        completed = self._add_payment('180', status='completed', days=-14)
+        failed = self._add_payment('180', status='nsf')
+        for index in range(1, 5):
+            self._add_payment('180', days=14 * index)
+        collection = CollectionPayment.objects.create(
+            loan=self.loan, payment=failed, amount=failed.amount,
+            status='failed', failure_reason='Non-sufficient funds', returned_at=timezone.now(),
+        )
+        with patch.object(LoanService, '_deferral_extra_interest', return_value=Decimal('0.00')):
+            LoanService.apply_collection_failure_fee(collection, reason='Non-sufficient funds')
+        self.loan.refresh_from_db()
+        balances = self._balance_after_map()
+        self.assertEqual(balances[str(completed.id)], Decimal('900.00'))
+        self.assertEqual(balances[str(failed.id)], Decimal('950.00'))
+        breakdown = LoanService.get_interest_breakdown(self.loan, include_timeline=False)
+        self.assertEqual(Decimal(breakdown['planned_interest']), Decimal('0.00'))
+        self.assertEqual(Decimal(breakdown['payoff_today']), Decimal('950.00'))
+        self.assertEqual(len(breakdown['nsf_charges']), 1)
+        self.assertEqual(breakdown['nsf_charges'][0]['nsf_fee'], '50.00')
+
     def test_stephanie_scenario_adjust_blocked_while_pending_keeps_single_row(self):
         """Pending $295 must not be layered with a new Adjust Schedule start row."""
         pending = self._add_payment("295.00", status="pending")
@@ -3778,8 +3805,8 @@ class PaymentScheduleIntegrityTests(APITestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.loan.refresh_from_db()
         self.assertTrue(Payment.objects.filter(pk=completed.pk, status="completed").exists())
-        self.assertTrue(Payment.objects.filter(pk=failed.pk, status="failed", amount=failed.amount).exists())
-        self.assertTrue(Payment.objects.filter(pk=nsf.pk, status="nsf", amount=nsf.amount).exists())
+        self.assertTrue(Payment.objects.filter(pk=failed.pk, status="failed").exists())
+        self.assertTrue(Payment.objects.filter(pk=nsf.pk, status="nsf").exists())
         self.assertFalse(Payment.objects.filter(pk=scheduled.pk).exists())
         rebuilt = list(
             self.loan.payments.filter(status="scheduled").order_by("scheduled_date", "created_at")
@@ -3823,7 +3850,7 @@ class PaymentScheduleIntegrityTests(APITestCase):
             format="json",
         )
         self.assertEqual(ok.status_code, 200, ok.data)
-        self.assertTrue(Payment.objects.filter(pk=pending.pk, status="failed", amount=pending.amount).exists())
+        self.assertTrue(Payment.objects.filter(pk=pending.pk, status="failed").exists())
         self.assertFalse(self.loan.payments.filter(status="pending").exists())
 
     def test_balloon_edit_removes_trailing_stub_and_single_terminal_zero(self):
@@ -4023,7 +4050,8 @@ class PaymentScheduleIntegrityTests(APITestCase):
         last.refresh_from_db()
         self.loan.refresh_from_db()
         self.assertEqual(last.amount, Decimal("147.19"))
-        self.assertEqual(fee.amount, Decimal("73.71"))
+        # $50 NSF + 28 days at 35% on financed $850 (500 + 70% brokerage), not on $883.09.
+        self.assertEqual(fee.amount, Decimal("72.82"))
         recovery = self.loan.payments.get(
             notes__startswith=LoanService.COLLECTION_FAILURE_RECOVERY_NOTE
         )
@@ -4040,17 +4068,17 @@ class PaymentScheduleIntegrityTests(APITestCase):
                 notes__startswith=LoanService.COLLECTION_FAILURE_INTEREST_NOTE,
             ).exists()
         )
-        self.assertEqual(self.loan.balance, Decimal("956.80"))
-        self.assertEqual(self.loan.total_amount, Decimal("956.80"))
+        self.assertEqual(self.loan.balance, Decimal("955.91"))
+        self.assertEqual(self.loan.total_amount, Decimal("955.91"))
 
         balances = self._balance_after_map()
-        self.assertEqual(balances[str(failed.id)], Decimal("956.80"))
-        self.assertEqual(balances[str(second.id)], Decimal("809.62"))
-        self.assertEqual(balances[str(third.id)], Decimal("662.44"))
-        self.assertEqual(balances[str(fourth.id)], Decimal("515.26"))
-        self.assertEqual(balances[str(fifth.id)], Decimal("368.08"))
-        self.assertEqual(balances[str(last.id)], Decimal("220.89"))
-        self.assertEqual(balances[str(recovery.id)], Decimal("73.71"))
+        self.assertEqual(balances[str(failed.id)], Decimal("955.91"))
+        self.assertEqual(balances[str(second.id)], Decimal("808.73"))
+        self.assertEqual(balances[str(third.id)], Decimal("661.55"))
+        self.assertEqual(balances[str(fourth.id)], Decimal("514.37"))
+        self.assertEqual(balances[str(fifth.id)], Decimal("367.19"))
+        self.assertEqual(balances[str(last.id)], Decimal("220.00"))
+        self.assertEqual(balances[str(recovery.id)], Decimal("72.82"))
         self.assertEqual(balances[str(fee.id)], Decimal("0.00"))
 
         response = self.client.get(f"/api/loans/{self.loan.id}/")
@@ -4059,21 +4087,24 @@ class PaymentScheduleIntegrityTests(APITestCase):
             row["id"]: Decimal(str(row["balance_after"]))
             for row in response.data["payments"]
         }
-        self.assertEqual(detail_balances[str(failed.id)], Decimal("956.80"))
-        self.assertEqual(detail_balances[str(last.id)], Decimal("220.89"))
-        self.assertEqual(detail_balances[str(recovery.id)], Decimal("73.71"))
+        self.assertEqual(detail_balances[str(failed.id)], Decimal("955.91"))
+        self.assertEqual(detail_balances[str(last.id)], Decimal("220.00"))
+        self.assertEqual(detail_balances[str(recovery.id)], Decimal("72.82"))
         self.assertEqual(detail_balances[str(fee.id)], Decimal("0.00"))
 
         customer_response = self.client.get(f"/api/customers/{self.customer.id}/loans/")
         self.assertEqual(customer_response.status_code, 200, customer_response.data)
         customer_loan = customer_response.data[0]
-        self.assertEqual(Decimal(str(customer_loan["balance"])), Decimal("956.80"))
+        self.assertEqual(Decimal(str(customer_loan["scheduled_balance"])), Decimal("955.91"))
+        # This legacy fixture has no failure timestamp: do not label its
+        # projected schedule total as a verified current balance.
+        self.assertIsNone(customer_loan["balance"])
         self.assertEqual(Decimal(str(customer_loan["collectedAmount"])), Decimal("0.00"))
         customer_balances = {
             row["id"]: Decimal(str(row["balance_after"]))
             for row in customer_loan["paymentSchedule"]
         }
-        self.assertEqual(customer_balances[str(failed.id)], Decimal("956.80"))
+        self.assertEqual(customer_balances[str(failed.id)], Decimal("955.91"))
         self.assertEqual(customer_balances[str(fee.id)], Decimal("0.00"))
 
     def test_collection_failure_logic_reapplies_for_second_failed_payment(self):
@@ -4101,8 +4132,8 @@ class PaymentScheduleIntegrityTests(APITestCase):
             notes__startswith=LoanService.COLLECTION_FAILURE_FEE_NOTE,
             notes__contains=f"Collection failure id: {first_collection.id}",
         )
-        self.assertEqual(self.loan.balance, Decimal("956.80"))
-        self.assertEqual(first_fee.amount, Decimal("73.71"))
+        self.assertEqual(self.loan.balance, Decimal("955.91"))
+        self.assertEqual(first_fee.amount, Decimal("72.82"))
         self.assertEqual(
             first_fee.scheduled_date,
             original_last.scheduled_date + timedelta(days=28),
@@ -4133,20 +4164,18 @@ class PaymentScheduleIntegrityTests(APITestCase):
         second_fee = second_fees[0]
 
         self.assertEqual(second_recovery.amount, Decimal("147.18"))
-        self.assertEqual(second_fee.id, first_fee.id)
-        self.assertEqual(second_fee.amount, Decimal("147.18"))
-        self.assertEqual(second_fees[1].amount, Decimal("2.22"))
+        self.assertEqual(len(second_fees), 1)
+        self.assertEqual(second_fee.amount, Decimal("145.64"))
         self.assertEqual(
             second_recovery.scheduled_date,
-            first_fee.scheduled_date - timedelta(days=14),
+            first_fee.scheduled_date,
         )
-        self.assertEqual(second_fee.scheduled_date, first_fee.scheduled_date)
         self.assertEqual(
-            second_fees[1].scheduled_date,
+            second_fee.scheduled_date,
             first_fee.scheduled_date + timedelta(days=14),
         )
-        self.assertEqual(self.loan.balance, Decimal("1032.49"))
-        self.assertEqual(self.loan.total_amount, Decimal("1032.49"))
+        self.assertEqual(self.loan.balance, Decimal("1028.73"))
+        self.assertEqual(self.loan.total_amount, Decimal("1028.73"))
 
         recovery_count = self.loan.payments.filter(
             notes__startswith=LoanService.COLLECTION_FAILURE_RECOVERY_NOTE,
@@ -4158,15 +4187,85 @@ class PaymentScheduleIntegrityTests(APITestCase):
             notes__startswith=LoanService.COLLECTION_FAILURE_INTEREST_NOTE,
         ).count()
         self.assertEqual(recovery_count, 2)
-        self.assertEqual(fee_count, 2)
+        self.assertEqual(fee_count, 1)
         self.assertEqual(interest_count, 0)
 
         balances = self._balance_after_map()
-        self.assertEqual(balances[str(first.id)], Decimal("1032.49"))
-        self.assertEqual(balances[str(second.id)], Decimal("1032.49"))
-        self.assertEqual(balances[str(second_recovery.id)], Decimal("149.40"))
-        self.assertEqual(balances[str(second_fee.id)], Decimal("2.22"))
-        self.assertEqual(balances[str(second_fees[1].id)], Decimal("0.00"))
+        self.assertEqual(balances[str(first.id)], Decimal("955.91"))
+        self.assertEqual(balances[str(second.id)], Decimal("1028.73"))
+        self.assertEqual(balances[str(second_recovery.id)], Decimal("145.64"))
+        self.assertEqual(balances[str(second_fee.id)], Decimal("0.00"))
+
+    def test_collection_failures_append_full_installments_then_final_remainder(self):
+        """Three $180 misses with $50 NSF + $20 interest become 7x$180 + $30."""
+        payments = [
+            self._add_payment("180.00", days=14 * index)
+            for index in range(6)
+        ]
+        self.loan.balance = Decimal("1080.00")
+        self.loan.total_amount = Decimal("1080.00")
+        self.loan.fee = Decimal("580.00")
+        self.loan.save(update_fields=["balance", "total_amount", "fee"])
+
+        with patch.object(
+            LoanService,
+            "_deferral_extra_interest",
+            return_value=Decimal("20.00"),
+        ):
+            for index in range(3):
+                payment = payments[index]
+                payment.status = "nsf"
+                payment.failure_reason = "Non-sufficient funds"
+                payment.save(update_fields=["status", "failure_reason"])
+                collection = CollectionPayment.objects.create(
+                    loan=self.loan,
+                    payment=payment,
+                    amount=payment.amount,
+                    status="failed",
+                    failure_reason="Non-sufficient funds",
+                )
+                LoanService.apply_collection_failure_fee(
+                    collection,
+                    reason="Non-sufficient funds",
+                )
+
+        self.loan.refresh_from_db()
+        rows = list(
+            self.loan.payments.exclude(status="cancelled").order_by(
+                "scheduled_date", "created_at", "id"
+            )
+        )
+        self.assertEqual(
+            [(row.amount, row.status) for row in rows],
+            [
+                (Decimal("180.00"), "nsf"),
+                (Decimal("180.00"), "nsf"),
+                (Decimal("180.00"), "nsf"),
+                (Decimal("180.00"), "unscheduled"),
+                (Decimal("180.00"), "unscheduled"),
+                (Decimal("180.00"), "unscheduled"),
+                (Decimal("180.00"), "unscheduled"),
+                (Decimal("180.00"), "unscheduled"),
+                (Decimal("180.00"), "unscheduled"),
+                (Decimal("180.00"), "unscheduled"),
+                (Decimal("30.00"), "unscheduled"),
+            ],
+        )
+        generated = [
+            row
+            for row in rows
+            if (row.notes or "").startswith(
+                (
+                    LoanService.COLLECTION_FAILURE_RECOVERY_NOTE,
+                    LoanService.COLLECTION_FAILURE_FEE_NOTE,
+                )
+            )
+        ]
+        self.assertEqual(
+            [row.scheduled_date for row in generated],
+            sorted({row.scheduled_date for row in generated}),
+        )
+        self.assertEqual(self.loan.balance, Decimal("1290.00"))
 
     def test_rebuild_collection_failure_schedule_converts_old_interest_rows(self):
         failed = self._add_payment("147.18", status="failed")
@@ -4268,6 +4367,19 @@ class PaymentScheduleIntegrityTests(APITestCase):
         self.loan.total_amount = Decimal("864.18")
         self.loan.fee = Decimal("364.18")
         self.loan.save(update_fields=["balance", "total_amount", "fee"])
+        bearing = LoanService.interest_bearing_balance(self.loan)
+        self.assertEqual(bearing, Decimal("673.39"))
+        extra_interest = LoanService._period_interest_for_balance(
+            self.loan,
+            outstanding=bearing,
+            days=14,
+        )
+        extra = LoanService.money(
+            LoanService.COLLECTION_FAILURE_FEE_AMOUNT + extra_interest
+        )
+        leftover = extra - (Decimal("176.61") - Decimal("157.74"))
+        self.assertEqual(extra_interest, Decimal("9.04"))
+        self.assertEqual(leftover, Decimal("40.17"))
 
         plan = LoanService.rebuild_collection_failure_schedule(
             self.loan,
@@ -4282,16 +4394,6 @@ class PaymentScheduleIntegrityTests(APITestCase):
             notes__startswith=LoanService.COLLECTION_FAILURE_FEE_NOTE,
         )
         last.refresh_from_db()
-        extra_interest = LoanService._period_interest_for_balance(
-            self.loan,
-            outstanding=Decimal("687.57"),
-            days=14,
-        )
-        extra = LoanService.money(
-            LoanService.COLLECTION_FAILURE_FEE_AMOUNT + extra_interest
-        )
-        leftover = extra - (Decimal("176.61") - Decimal("157.74"))
-        self.assertEqual(leftover, Decimal("40.36"))
         self.assertEqual(plan["collections_count"], 1)
         self.assertEqual(plan["delete_count"], 0)
         self.assertEqual(plan["create_count"], 2)
@@ -4301,15 +4403,15 @@ class PaymentScheduleIntegrityTests(APITestCase):
         self.assertEqual(fee.amount, leftover)
         self.assertEqual(fee.scheduled_date, last.scheduled_date + timedelta(days=14))
         self.assertIn(f"Collection failure id: {collection.id}", fee.notes)
-        self.assertEqual(self.loan.balance, Decimal("746.80"))
-        self.assertEqual(self.loan.total_amount, Decimal("923.41"))
+        self.assertEqual(self.loan.balance, Decimal("746.61"))
+        self.assertEqual(self.loan.total_amount, Decimal("923.22"))
 
         balances = self._balance_after_map()
-        self.assertEqual(balances[str(first.id)], Decimal("746.80"))
-        self.assertEqual(balances[str(failed.id)], Decimal("746.80"))
-        self.assertEqual(balances[str(third.id)], Decimal("570.19"))
-        self.assertEqual(balances[str(fourth.id)], Decimal("393.58"))
-        self.assertEqual(balances[str(last.id)], Decimal("216.97"))
+        self.assertEqual(balances[str(first.id)], Decimal("687.57"))
+        self.assertEqual(balances[str(failed.id)], Decimal("746.61"))
+        self.assertEqual(balances[str(third.id)], Decimal("570.00"))
+        self.assertEqual(balances[str(fourth.id)], Decimal("393.39"))
+        self.assertEqual(balances[str(last.id)], Decimal("216.78"))
         self.assertEqual(balances[str(recovery.id)], leftover)
         self.assertEqual(balances[str(fee.id)], Decimal("0.00"))
 
@@ -4333,12 +4435,17 @@ class PaymentScheduleIntegrityTests(APITestCase):
         self.loan.total_amount = Decimal("864.18")
         self.loan.fee = Decimal("364.18")
         self.loan.save(update_fields=["balance", "total_amount", "fee"])
+        self.assertEqual(
+            LoanService.interest_bearing_balance(self.loan),
+            Decimal("673.39"),
+        )
         extra_interest = LoanService._deferral_extra_interest(self.loan, 14)
         extra = LoanService.money(
             LoanService.COLLECTION_FAILURE_FEE_AMOUNT + extra_interest
         )
         leftover = extra - (Decimal("176.61") - Decimal("157.74"))
-        self.assertEqual(leftover, Decimal("40.36"))
+        self.assertEqual(extra_interest, Decimal("9.04"))
+        self.assertEqual(leftover, Decimal("40.17"))
 
         fee = LoanService.apply_collection_failure_fee(
             collection,
@@ -4369,7 +4476,7 @@ class PaymentScheduleIntegrityTests(APITestCase):
             ],
         )
         balances = self._balance_after_map()
-        self.assertEqual(balances[str(first.id)], self.loan.balance)
+        self.assertEqual(balances[str(first.id)], self.loan.balance - extra)
         self.assertEqual(balances[str(failed.id)], self.loan.balance)
         self.assertEqual(balances[str(third.id)], self.loan.balance - Decimal("176.61"))
         self.assertEqual(balances[str(fourth.id)], self.loan.balance - Decimal("353.22"))
@@ -4429,7 +4536,7 @@ class PaymentScheduleIntegrityTests(APITestCase):
             ],
         )
         balances = self._balance_after_map()
-        self.assertEqual(balances[str(first.id)], Decimal("737.57"))
+        self.assertEqual(balances[str(first.id)], Decimal("687.57"))
         self.assertEqual(balances[str(failed.id)], Decimal("737.57"))
         self.assertEqual(balances[str(third.id)], Decimal("560.96"))
         self.assertEqual(balances[str(fourth.id)], Decimal("384.35"))
@@ -4556,7 +4663,7 @@ class PaymentScheduleIntegrityTests(APITestCase):
             .order_by("scheduled_date", "created_at", "id")
             .last()
         )
-        self.assertEqual(balances[str(first.id)], self.loan.balance)
+        self.assertEqual(balances[str(first.id)], self.loan.balance - Decimal("72.82"))
         self.assertEqual(balances[str(second.id)], self.loan.balance)
         self.assertEqual(balances[str(last.id)], Decimal("0.00"))
 
@@ -5431,7 +5538,8 @@ class PaymentScheduleIntegrityTests(APITestCase):
         self.assertFalse(
             self.loan.payments.filter(status__in=["scheduled", "unscheduled"]).exists()
         )
-        self.assertFalse(Payment.objects.filter(id=leftover.id).exists())
+        leftover.refresh_from_db()
+        self.assertEqual(leftover.status, 'cancelled')
 
         interac = self.loan.payments.get(type="etransfer", status="completed")
         revert = self.client.post(
@@ -5488,7 +5596,9 @@ class PaymentScheduleIntegrityTests(APITestCase):
         self.assertEqual(collection.status, "processing")
         self.assertEqual(nsf.status, "nsf")
         self.assertEqual(self.loan.balance, Decimal("194.36"))
-        self.assertEqual(later.amount, Decimal("194.36"))
+        # The in-flight 147.18 still counts toward the balance, so the later row
+        # holds only the rest; re-adding it would over-collect if the EFT failed.
+        self.assertEqual(later.amount, Decimal("47.18"))
 
         SettlementService.complete_if_eligible(collection)
         collection.refresh_from_db()
@@ -6456,6 +6566,7 @@ class ScheduleFrequencyAndDeferralInterestTests(APITestCase):
         )
         self.customer = Customer.objects.create(
             portal_user=self.portal_user,
+            lender=self.staff.effective_lender,
             first_name="Freq",
             last_name="Customer",
             email="freq-customer@example.com",
@@ -6546,9 +6657,10 @@ class ScheduleFrequencyAndDeferralInterestTests(APITestCase):
             status="scheduled",
         )
 
-        # 883.09 * 0.35 / 365 * 14
+        # Interest accrues on financed principal only (500 + 70% brokerage), not on
+        # scheduled interest already inside the 883.09 balance.
         expected_interest = self.LoanService.money(
-            Decimal("883.09")
+            Decimal("850.00")
             * (Decimal("35.00") / Decimal("100") / Decimal("365"))
             * Decimal("14")
         )
@@ -6569,7 +6681,7 @@ class ScheduleFrequencyAndDeferralInterestTests(APITestCase):
 
         self.assertEqual(first.scheduled_date, last.scheduled_date + timedelta(days=14))
         self.assertEqual(first.amount, Decimal("147.18") + expected_interest)
-        delta = Decimal("35.00") + expected_interest
+        delta = expected_interest
         self.assertEqual(self.loan.balance, original_balance + delta)
         self.assertEqual(self.loan.total_amount, original_total + delta)
         self.assertEqual(self.loan.fee, Decimal("383.09") + delta)

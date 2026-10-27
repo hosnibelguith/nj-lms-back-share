@@ -26,11 +26,13 @@ class Command(BaseCommand):
             if not tx_id:
                 continue
             collection = CollectionPayment.objects.filter(
+                processor='zumrails',
                 processor_transaction_id=tx_id,
             ).first()
             if collection is None and len(tx_id) >= 12:
                 matches = list(
                     CollectionPayment.objects.filter(
+                        processor='zumrails',
                         processor_transaction_id__startswith=tx_id,
                     )[:2]
                 )

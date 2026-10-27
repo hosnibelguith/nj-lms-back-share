@@ -673,6 +673,9 @@ def funding_configuration_ready(loan: Loan) -> dict:
     eft_configured = bool(eft.get("account") or loan.bank_account)
     collections_configured = bool(collections_account)
     blockers = []
+    from loans.ibv_policy import ibv_satisfied
+    if not ibv_satisfied(loan):
+        blockers.append('IBV is required before funding.')
     warnings = []
     arrive_loan = is_arrive_funded_loan(loan)
     active_funding = get_active_funding_attempt(loan)
@@ -761,6 +764,7 @@ def apply_collection_failure(collection: CollectionPayment, *, reason: str, stat
     from .collection_policy import classify_failure_reason
 
     was_settled = collection.status == "completed"
+    was_paid_off = Loan.objects.filter(pk=collection.loan_id, status="paid_off").exists()
     collection.status = status
     collection.failure_reason = reason
     update_fields = ["status", "failure_reason", "updated_at"]
@@ -776,7 +780,14 @@ def apply_collection_failure(collection: CollectionPayment, *, reason: str, stat
         else:
             payment.fail(reason)
 
-    if was_settled:
+    from .services import LoanService
+    is_deferral_fee = payment and LoanService.is_deferral_fee_payment(payment)
+    if is_deferral_fee:
+        log_activity(collection.loan, 'payment_failed', 'Deferral fee collection failed',
+                     'The separate deferral fee remains unpaid; loan repayments and balance are unchanged.',
+                     metadata={'collection_payment_id': str(collection.id), 'failure_reason': reason})
+        return
+    if was_settled and not is_deferral_fee:
         loan = collection.loan
         loan.balance += collection.amount
         update_fields = ["balance", "updated_at"]
@@ -787,6 +798,29 @@ def apply_collection_failure(collection: CollectionPayment, *, reason: str, stat
         loan.save(update_fields=update_fields)
 
     from .services import LoanService
+
+    # No NSF fee or recovery on a loan that was already paid off or owes nothing.
+    loan = Loan.objects.get(pk=collection.loan_id)
+    quote = LoanService.daily_payoff_breakdown(loan, check_stored_balance=False)
+    owes = (not quote.get("daily_payoff_available")) or LoanService.money(Decimal(quote["payoff_today"])) > 0
+    if was_paid_off or not owes:
+        if was_settled and was_paid_off and owes:
+            # The payoff itself came back: restore it, stop, and let staff decide.
+            loan.mark_stopped(notes=f"Payoff payment returned: {reason or 'Unknown reason'}")
+        log_activity(
+            loan,
+            "payment_failed",
+            "Collection Failed After Payoff",
+            (
+                f"Zūm collection failed: {reason or 'Unknown reason'}. The loan was already paid off or owed "
+                "nothing, so no NSF fee was charged and no new collection was scheduled."
+            ),
+            metadata={"collection_payment_id": str(collection.id), "failure_reason": reason,
+                      "staff_alert": True, "alert_kind": "collection_failure", "is_resolved": False},
+        )
+        from .collection_state import sync_customer_status
+        sync_customer_status(loan)
+        return
 
     fee_payment = LoanService.apply_collection_failure_fee(collection, reason=reason)
     log_activity(
@@ -806,6 +840,9 @@ def apply_collection_failure(collection: CollectionPayment, *, reason: str, stat
             "is_resolved": False,
         },
     )
+
+    from .collection_state import sync_customer_status
+    sync_customer_status(collection.loan)
 
     # Capture the final balance in the same transaction; delivery runs after commit.
     if collection._state.db == 'default':
@@ -1341,6 +1378,8 @@ class FundingService:
                     )
                 if loan.status != "pending_funding":
                     raise ValueError("Only loans pending funding can be funded.")
+                from loans.ibv_policy import require_ibv
+                require_ibv(loan)
                 if not loan.contract_signed:
                     raise ValueError("Contract must be signed before funding.")
                 if loan.government_id_required and not loan.has_government_id:
@@ -1563,7 +1602,7 @@ class FundingService:
         # Heal completed AP that never flipped the loan to active.
         if loan.status == "pending_funding":
             completed = (
-                FundedPayment.objects.filter(loan=loan, status="completed")
+                FundedPayment.objects.filter(processor="zumrails", loan=loan, status="completed")
                 .order_by("-created_at")
                 .first()
             )
@@ -1603,6 +1642,8 @@ class FundingService:
                     )
             return funding
 
+        if funding.processor != "zumrails":
+            return funding
         tx_id = (funding.processor_transaction_id or "").strip()
         if not tx_id:
             return funding
@@ -1789,6 +1830,8 @@ class CollectionService:
         try:
             with transaction.atomic():
                 loan = Loan.objects.select_for_update().select_related("customer").get(pk=loan.pk)
+                if loan.collection_mode == 'interac':
+                    raise ValueError('Interac Arrangement is active; EFT collections are disabled.')
                 if loan.status == "stopped":
                     raise ValueError("Collections are stopped on this loan.")
                 if payment:
@@ -1796,6 +1839,15 @@ class CollectionService:
                         pk=payment.pk,
                         loan=loan,
                     )
+                from .services import LoanService
+                fee_only = payment is not None and LoanService.is_deferral_fee_payment(payment)
+                if loan.status == "paid_off" and not fee_only:
+                    raise ValueError("This loan is paid off; no collection can be sent.")
+                if not fee_only:
+                    quote = LoanService.daily_payoff_breakdown(loan, check_stored_balance=False)
+                    if quote.get("daily_payoff_available") and LoanService.money(Decimal(quote["payoff_today"])) <= 0:
+                        raise ValueError("Nothing is owed on this loan; no collection can be sent.")
+                if payment:
                     if payment.status == "unscheduled":
                         raise ValueError("Unscheduled payments are not sent to Zum.")
                     if payment.collection_attempts.filter(
@@ -2115,6 +2167,8 @@ class SettlementService:
                 collection.save(update_fields=["zum_status", "updated_at"])
             return collection
 
+        if collection.processor != "zumrails":
+            return collection
         tx_id = (collection.processor_transaction_id or "").strip()
         if not tx_id:
             return collection
@@ -2158,7 +2212,7 @@ class SettlementService:
         seen = set()
         healed = 0
         candidate_lists = [
-            CollectionPayment.objects.filter(status="processing").filter(
+            CollectionPayment.objects.filter(processor="zumrails", status="processing").filter(
                 Q(zum_status__icontains="Failed")
                 | Q(zum_status__iexact="Returned")
                 | Q(zum_status__iexact="Rejected")
@@ -2166,7 +2220,7 @@ class SettlementService:
         ]
         if not local_only:
             candidate_lists.extend([
-                CollectionPayment.objects.filter(
+                CollectionPayment.objects.filter(processor="zumrails",
                     status="completed",
                     processor_transaction_id__isnull=False,
                     initiated_at__gte=now - timedelta(days=60),
@@ -2175,7 +2229,7 @@ class SettlementService:
                     Q(zum_status__isnull=True)
                     | ~Q(zum_status__iexact="Completed")
                 ).order_by("initiated_at"),
-                CollectionPayment.objects.filter(
+                CollectionPayment.objects.filter(processor="zumrails",
                     status="processing",
                     processor_transaction_id__isnull=False,
                     settlement_due_at__lte=now,
@@ -2210,6 +2264,8 @@ class SettlementService:
     @transaction.atomic
     def complete_if_eligible(collection: CollectionPayment):
         collection = CollectionPayment.objects.select_for_update().select_related("loan").get(pk=collection.pk)
+        if collection.processor != "zumrails":
+            return False
         if collection.status != "processing":
             return False
         if not collection.processor_transaction_id or not collection.settlement_due_at:
@@ -2234,7 +2290,13 @@ class SettlementService:
             collection.payment.reference = collection.processor_transaction_id
             collection.payment.save(update_fields=["status", "processed_at", "reference"])
 
+        from .services import LoanService
+        if collection.payment and LoanService.is_deferral_fee_payment(collection.payment):
+            # Settlement records the fee receipt without paying down the loan or trimming installments.
+            return True
         collection.loan.apply_payment(collection.amount)
+        from .collection_state import recover_after_receipt
+        collection.loan = recover_after_receipt(collection.loan, collection.payment, collection=collection)
         from .services import LoanService
 
         # Manual/Interac credits may have shortened the remaining schedule against
@@ -2251,7 +2313,7 @@ class SettlementService:
 
     @staticmethod
     def process_due():
-        missing_due = CollectionPayment.objects.filter(
+        missing_due = CollectionPayment.objects.filter(processor="zumrails",
             status="processing",
             processor_transaction_id__isnull=False,
             settlement_due_at__isnull=True,
@@ -2262,7 +2324,7 @@ class SettlementService:
 
         SettlementService.reconcile_missed_failures()
 
-        due = CollectionPayment.objects.filter(
+        due = CollectionPayment.objects.filter(processor="zumrails",
             status="processing",
             processor_transaction_id__isnull=False,
             settlement_due_at__lte=timezone.now(),

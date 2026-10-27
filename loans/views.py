@@ -9,7 +9,7 @@ from rest_framework.response import Response
 
 from django.utils import timezone
 from django.utils.dateparse import parse_date
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q, Sum, Count, Value, CharField, Exists, OuterRef, Subquery
 from django.db.models.functions import Coalesce, TruncDate, Concat
 
@@ -66,6 +66,7 @@ from .serializers import (
     LoanReactivateSerializer,
     FundedPaymentSerializer,
     BankHolidaySerializer,
+    BankHolidayUploadRowSerializer,
     TrusteeStatementSerializer,
 )
 from .statements import build_trustee_statement_pdf
@@ -136,7 +137,7 @@ class FundingMethodRecommendationViewSet(viewsets.ModelViewSet):
 
 class LoanViewSet(viewsets.ModelViewSet):
     queryset = Loan.objects.select_related(
-        'customer', 'bank_account', 'approved_by'
+        'customer', 'bank_account', 'approved_by', 'active_status_payment'
     ).prefetch_related('payments', 'state_events')
 
     permission_classes = [StaffOnlyPermission]
@@ -283,10 +284,14 @@ class LoanViewSet(viewsets.ModelViewSet):
         status_param = None if ignore_status else self.request.query_params.get('status')
         if status_param:
             statuses = [part.strip() for part in status_param.split(',') if part.strip()]
-            if len(statuses) == 1:
-                qs = qs.filter(status=statuses[0])
-            elif statuses:
-                qs = qs.filter(status__in=statuses)
+            if statuses:
+                status_query = Q()
+                for value in statuses:
+                    if value in ('eft_active', 'interac_active'):
+                        status_query |= Loan.active_status_filter(value.removesuffix('_active'))
+                    else:
+                        status_query |= Q(status=value)
+                qs = qs.filter(status_query)
             # Pending Funding tab = still needs funding (not already sent / in progress).
             if statuses == ['pending_funding']:
                 qs = self._exclude_active_funding(qs)
@@ -382,6 +387,8 @@ class LoanViewSet(viewsets.ModelViewSet):
                     Q(customer__portal_user__flinks_email__icontains=raw) |
                     Q(customer__phone__icontains=raw) |
                     Q(customer__phone_normalized__icontains=raw) |
+                    Q(customer__id__icontains=raw) |
+                    Q(customer__portal_user__flinks_name__icontains=raw) |
                     Q(customer__arrive_application_id__icontains=raw) |
                     Q(customer__arrive_event_id__icontains=raw) |
                     Q(customer__arrive_zum_user_id__icontains=raw) |
@@ -464,10 +471,7 @@ class LoanViewSet(viewsets.ModelViewSet):
         filters (search, province, AI, IBV, dates) still apply.
         """
         qs = self._filtered_queryset(ignore_status=True)
-        defaulted_count = CollectionPayment.objects.filter(
-            self._returned_collection_q(),
-            loan__customer__lender=request.user.effective_lender,
-        ).count()
+        defaulted_count = qs.filter(status='defaulted').count()
         by_status = {
             row['status']: row['count']
             for row in qs.values('status').annotate(count=Count('id'))
@@ -494,6 +498,8 @@ class LoanViewSet(viewsets.ModelViewSet):
             'pending_funding': pending_funding_count,
             'funding_failed': funding_failed_count,
             'active': by_status.get('active', 0),
+            'eft_active': qs.filter(Loan.active_status_filter('eft')).count(),
+            'interac_active': qs.filter(Loan.active_status_filter('interac')).count(),
             'declined': by_status.get('human_declined', 0),
             'expired': by_status.get('expired', 0),
             'paid_off': by_status.get('paid_off', 0),
@@ -509,8 +515,12 @@ class LoanViewSet(viewsets.ModelViewSet):
     def approve(self, request, pk=None):
         loan = self.get_object()
 
-        if loan.status not in ['pending', 'pending_signature', 'pending_id']:
-            return Response({'error': 'Only pending or pending signature loans can be approved'}, status=400)
+        if loan.status not in ['ibv_pending', 'pending', 'pending_signature', 'pending_id']:
+            return Response({'error': 'Only applications awaiting IBV, review, signature, or ID can be approved'}, status=400)
+
+        from loans.ibv_policy import ibv_satisfied
+        if not ibv_satisfied(loan):
+            return Response({'error': 'IBV is mandatory for this application.'}, status=400)
 
         serializer = LoanApproveSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -547,9 +557,45 @@ class LoanViewSet(viewsets.ModelViewSet):
                 {'error': 'This loan is not eligible for early renewal.'},
                 status=400,
             )
-        requested_amount = request.data.get('requested_amount')
+        raw_amount = request.data.get('requested_amount')
+        if raw_amount in (None, ''):
+            return Response(
+                {'error': 'Choose the new loan amount.'},
+                status=400,
+            )
+        try:
+            requested_amount = LoanService.money(Decimal(str(raw_amount)))
+        except Exception:
+            return Response({'error': 'Enter a valid loan amount.'}, status=400)
+        if requested_amount <= 0:
+            return Response({'error': 'Enter a valid loan amount.'}, status=400)
         try:
             new_loan = LoanService.start_early_renewal(
+                loan.customer,
+                user=request.user,
+                requested_amount=requested_amount,
+            )
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
+        return Response(LoanSerializer(new_loan).data, status=201)
+
+    @action(detail=True, methods=['post'], url_path='start-renewal')
+    def start_renewal(self, request, pk=None):
+        loan = self.get_object()
+        if loan.status != 'paid_off':
+            return Response(
+                {'error': 'A renewal without a balance transfer is only available after a loan is paid off.'},
+                status=400,
+            )
+        raw_amount = request.data.get('requested_amount')
+        if raw_amount in (None, ''):
+            return Response({'error': 'Choose the new loan amount.'}, status=400)
+        try:
+            requested_amount = LoanService.money(Decimal(str(raw_amount)))
+        except Exception:
+            return Response({'error': 'Enter a valid loan amount.'}, status=400)
+        try:
+            new_loan = LoanService.start_paid_off_renewal(
                 loan.customer,
                 user=request.user,
                 requested_amount=requested_amount,
@@ -808,10 +854,11 @@ class LoanViewSet(viewsets.ModelViewSet):
         old_balance = None
         amount_deducted = None
         if previous is not None:
-            old_balance = previous.balance
+            from loans.renewal import settlement_amount
             amount_deducted = loan.renewal_payoff_amount
             if amount_deducted is None:
-                amount_deducted = old_balance
+                amount_deducted = settlement_amount(previous)
+            old_balance = amount_deducted
         return Response({
             'amount': disbursement,
             'principal': loan.principal,
@@ -1190,6 +1237,36 @@ class LoanViewSet(viewsets.ModelViewSet):
         loan.refresh_from_db()
         return Response(LoanSerializer(loan).data)
 
+    @action(detail=True, methods=['post'], url_path='interac-arrangement')
+    def interac_arrangement(self, request, pk=None):
+        if not request.user.has_permission(2):
+            return Response({'error': 'Agent permission is required.'}, status=403)
+        loan = self.get_object()
+        if request.data.get('confirmed') is not True:
+            return Response({'error': 'Confirm that future payments will be made by Interac.'}, status=400)
+        from .collection_state import interac_arrangement
+        try:
+            loan = interac_arrangement(loan, request.user)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
+        return Response(LoanSerializer(loan).data)
+
+    @action(detail=True, methods=['post'], url_path='resume-eft')
+    def resume_eft(self, request, pk=None):
+        if not request.user.has_permission(2):
+            return Response({'error': 'Agent permission is required.'}, status=403)
+        loan = self.get_object()
+        if request.data.get('confirmed') is not True:
+            return Response({'error': 'Confirm that future payments will be collected by EFT.'}, status=400)
+        serializer = LoanReactivateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        from .collection_state import resume_eft
+        try:
+            loan = resume_eft(loan, request.user, **serializer.validated_data)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
+        return Response(LoanSerializer(loan).data)
+
     @action(detail=True, methods=['post'])
     def apply_rebate(self, request, pk=None):
         loan = self.get_object()
@@ -1269,6 +1346,11 @@ class LoanViewSet(viewsets.ModelViewSet):
 
         loan.refresh_from_db()
         return Response(LoanSerializer(loan).data)
+
+    @action(detail=True, methods=['get'], url_path='account-history')
+    def account_history(self, request, pk=None):
+        from .accounting import account_payload
+        return Response(account_payload(self.get_object()))
 
     @action(detail=True, methods=['get'], url_path='interest-breakdown')
     def interest_breakdown(self, request, pk=None):
@@ -1595,11 +1677,12 @@ class PaymentViewSet(viewsets.ModelViewSet):
         if (
             payment.status in ('failed', 'nsf')
             or LoanService.is_collection_failure_extra_payment(payment)
+            or LoanService.is_deferral_fee_payment(payment)
         ):
             return Response(
                 {
                     'error': (
-                        'Failed payments, NSF fees, and extra interest '
+                        'Failed payments, deferral fees, NSF fees, and extra interest '
                         'cannot be removed from the schedule.'
                     )
                 },
@@ -1672,18 +1755,24 @@ class PaymentViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def complete(self, request, pk=None):
         payment = self.get_object()
+        if blocked := _paid_off_block(payment):
+            return blocked
         payment.complete(user=request.user)
         return Response(PaymentSerializer(payment).data)
 
     @action(detail=True, methods=['post'])
     def fail(self, request, pk=None):
         payment = self.get_object()
+        if blocked := _paid_off_block(payment):
+            return blocked
         payment.fail(request.data.get('reason', ''))
         return Response(PaymentSerializer(payment).data)
 
     @action(detail=True, methods=['post'])
     def nsf(self, request, pk=None):
         payment = self.get_object()
+        if blocked := _paid_off_block(payment):
+            return blocked
         processing = payment.collection_attempts.filter(status='processing').first()
         if processing:
             from .zumrails import apply_collection_failure
@@ -1707,6 +1796,16 @@ class PaymentViewSet(viewsets.ModelViewSet):
             )
         payment.refresh_from_db()
         return Response(PaymentSerializer(payment).data)
+
+
+def _paid_off_block(payment):
+    """Rows of a paid-off loan cannot be completed, failed or charged an NSF fee."""
+    if payment.loan.status == 'paid_off':
+        return Response(
+            {'error': 'This loan is paid off; its payments can no longer be completed, failed or marked NSF.'},
+            status=400,
+        )
+    return None
 
 
 def _parse_holiday_csv(uploaded_file):
@@ -1767,7 +1866,13 @@ class BankHolidayViewSet(viewsets.ModelViewSet):
                 },
                 status=400,
             )
-        serializer.save(created_by=request.user)
+        try:
+            serializer.save(created_by=request.user)
+        except IntegrityError:
+            return Response(
+                {'error': 'This date is already on the bank holiday calendar.'},
+                status=400,
+            )
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
     @action(detail=False, methods=['get'])
@@ -1830,7 +1935,7 @@ class BankHolidayViewSet(viewsets.ModelViewSet):
                 status=400,
             )
 
-        serializer = BankHolidaySerializer(data=raw_holidays, many=True)
+        serializer = BankHolidayUploadRowSerializer(data=raw_holidays, many=True)
         serializer.is_valid(raise_exception=True)
         rows = serializer.validated_data
         years = {row['date'].year for row in rows}

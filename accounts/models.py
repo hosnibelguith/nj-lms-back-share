@@ -7,7 +7,7 @@ from django.utils import timezone
 
 class UserManager(BaseUserManager):
     """Custom user manager for staff users and customer portal users."""
-    
+
     def create_user(self, email, password=None, **extra_fields):
         if not email:
             raise ValueError('Users must have an email address')
@@ -39,6 +39,46 @@ class Lender(models.Model):
     nsf_fee_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('50.00'))
     brokerage_percent = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('70.00'))
     interest_percent = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('35.00'))
+    payment_application_order = models.CharField(
+        max_length=32,
+        choices=[
+            ('fees_interest_first', 'Fees and interest, then principal'),
+            ('principal_first', 'Principal, then fees and interest'),
+        ],
+        default='fees_interest_first',
+    )
+    applications_ibv_policy = models.CharField(max_length=16, choices=[('mandatory', 'Mandatory'), ('optional', 'Optional'), ('not_required', 'Not Required')], default='mandatory')
+    renewal_ibv_policy = models.CharField(max_length=10, choices=[('mandatory', 'Mandatory'), ('optional', 'Optional')], default='mandatory')
+    renewals_enabled = models.BooleanField(default=True)
+    renewal_max_remaining_payments = models.PositiveSmallIntegerField(default=1)
+    renewal_min_repayment_percent = models.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        default=Decimal('1.00'),
+    )
+    renewal_percentage_basis = models.CharField(
+        max_length=32,
+        choices=[('cash_principal', 'Original cash principal only')],
+        default='cash_principal',
+    )
+    renewal_stop_payment_policy = models.CharField(
+        max_length=16,
+        choices=[('block', 'Block'), ('allow', 'Allow')],
+        default='block',
+    )
+    renewal_history_scope = models.CharField(
+        max_length=32,
+        choices=[
+            ('current_loan', 'Current loan'),
+            ('all_loans', 'All previous loans'),
+        ],
+        default='current_loan',
+    )
+    renewal_processing_policy = models.CharField(
+        max_length=16,
+        choices=[('block', 'Block'), ('allow', 'Allow')],
+        default='block',
+    )
     is_active = models.BooleanField(default=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -90,7 +130,7 @@ class User(AbstractUser):
         ('staff', 'Staff'),
         ('customer', 'Customer'),
     ]
-    
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     lender = models.ForeignKey(
         Lender,
@@ -117,19 +157,19 @@ class User(AbstractUser):
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
-    
+
     objects = UserManager()
-    
+
     USERNAME_FIELD = 'email'
     REQUIRED_FIELDS = ['full_name']
-    
+
     class Meta:
         db_table = 'accounts_user'
         ordering = ['-created_at']
-    
+
     def __str__(self):
         return f"{self.full_name} ({self.email})"
-    
+
     def has_permission(self, required_level: int) -> bool:
         return self.permission_level >= required_level
 
@@ -158,7 +198,7 @@ class Customer(models.Model):
         ('YT', 'Yukon'),
         ('NU', 'Nunavut'),
     ]
-    
+
     STATUS_CHOICES = [
         ('active', 'Active'),
         ('collections', 'Collections'),
@@ -173,7 +213,7 @@ class Customer(models.Model):
         ('contract', 'Contract'),
         ('portal_active', 'Portal Active'),
     ]
-    
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     lender = models.ForeignKey(
         Lender,
@@ -302,7 +342,7 @@ class Customer(models.Model):
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
-    
+
     class Meta:
         db_table = 'accounts_customer'
         ordering = ['-created_at']
@@ -312,14 +352,14 @@ class Customer(models.Model):
             models.Index(fields=['last_name', 'first_name'], name='acct_cust_name_idx'),
             models.Index(fields=['onboarding_stage', '-created_at'], name='acct_cust_stage_created_idx'),
         ]
-    
+
     def __str__(self):
         return f"{self.first_name} {self.last_name}"
-    
+
     @property
     def full_name(self):
         return f"{self.first_name} {self.last_name}".strip()
-    
+
     @property
     def full_address(self):
         parts = [self.address_line_1, self.address_line_2, self.city, self.province, self.postal_code]
@@ -388,7 +428,7 @@ class GlobalSetting(models.Model):
     value = models.TextField(blank=True, null=True)
     description = models.TextField(blank=True, null=True)
     is_secret = models.BooleanField(default=False, help_text="If True, UI should mask this value.")
-    
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

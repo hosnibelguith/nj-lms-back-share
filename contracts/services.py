@@ -14,7 +14,7 @@ from django.utils import timezone
 from accounts.models import Customer, GlobalSetting
 
 
-AGREEMENT_VERSION = "mohawk-channel-v2"
+AGREEMENT_VERSION = "mohawk-schedule-v3"
 
 
 def is_arrive_customer(customer) -> bool:
@@ -181,8 +181,14 @@ def _payment_frequency_label(frequency_days: int) -> str:
     return f"every {frequency_days} days"
 
 
+def agreement_payments(loan):
+    return loan.payments.filter(
+        type='scheduled', status__in=('scheduled', 'unscheduled', 'pending'),
+    ).order_by('scheduled_date', 'created_at', 'id')
+
+
 def _build_amortization_table(loan) -> str:
-    payments = list(loan.payments.order_by("scheduled_date", "created_at"))
+    payments = list(agreement_payments(loan))
     if not payments:
         return (
             '<p class="muted">Payment schedule will be confirmed from your loan terms.</p>'
@@ -195,14 +201,13 @@ def _build_amortization_table(loan) -> str:
             f"<td>{index}</td>"
             f"<td>{_esc(payment.scheduled_date)}</td>"
             f"<td class='num'>${_esc(_money(payment.amount))}</td>"
-            f"<td>{_esc(payment.get_status_display() if hasattr(payment, 'get_status_display') else payment.status)}</td>"
             "</tr>"
         )
 
     return (
         '<div class="table-wrap"><table class="schedule">'
         "<thead><tr>"
-        "<th>#</th><th>Due date</th><th>Amount</th><th>Status</th>"
+        "<th>#</th><th>Due date</th><th>Amount (CAD)</th>"
         "</tr></thead>"
         f"<tbody>{''.join(rows)}</tbody>"
         "</table></div>"
@@ -213,8 +218,8 @@ def build_agreement_context(customer, loan) -> dict[str, str]:
     lender = _lender_settings()
     bank = _primary_bank_account(customer)
     formula = getattr(loan, "formula", None)
-    frequency_days = int(getattr(formula, "default_frequency_days", None) or 14)
-    payments = list(loan.payments.order_by("scheduled_date", "created_at"))
+    frequency_days = int(loan.pricing_frequency_days or getattr(formula, "default_frequency_days", None) or 14)
+    payments = list(agreement_payments(loan))
     first_payment = payments[0] if payments else None
     first_amount = (
         first_payment.amount
@@ -242,7 +247,7 @@ def build_agreement_context(customer, loan) -> dict[str, str]:
         "loan_first_payment_amount": _money(first_amount),
         "loan_first_payment_date": _plain(first_date),
         "loan_pending_first_payment_date": _plain(first_date),
-        "pay_frequency": _payment_frequency_label(frequency_days),
+        "pay_frequency": {"weekly": "weekly", "bi-weekly": "biweekly", "monthly": "monthly", "twice-monthly": "twice monthly"}.get(loan.schedule_frequency, _payment_frequency_label(frequency_days)),
         "amortization_schedule_table_small": _build_amortization_table(loan),
         "bank_name": _plain(getattr(bank, "name", None), "Verified bank account"),
         "bank_institution_number": _plain(getattr(bank, "institution_number", None)),
@@ -302,52 +307,10 @@ AGREEMENT_HTML = """
 
   <p>Interest at the annual rate disclosed in this Agreement is calculated on the outstanding Principal Amount using a daily periodic rate equal to the annual rate divided by 365. The Principal Amount may consist of the {funding_principal_components} and financed third-party or cosigner service fees, if applicable. Interest begins to accrue on the Funding Date and continues until all principal, fees, and accrued interest are paid in full.</p>
 
-  <p><strong>Consideration:</strong> The Lender and the Borrower agree on a payment plan of {loan_number_of_payments} of payments of {loan_first_payment_amount} dollars ($CAD) each. The payment period is effective upon signature of this contract and the first of these payments is due on {loan_first_payment_date}. The Payment Schedule is established as follows:</p>
+  <p><strong>Consideration:</strong> The Lender and the Borrower agree on a payment plan of {loan_number_of_payments} payments, with the dates and amounts in CAD shown below. The payment period is effective upon signature of this contract and the first of these payments is due on {loan_first_payment_date}. The Payment Schedule is established as follows:</p>
 
+  <h2>Repayment schedule</h2>
   {amortization_schedule_table_small}
-
-  <section class="example-box">
-    <h3>ILLUSTRATIVE REPAYMENT EXAMPLE — EXAMPLE ONLY, NOT THE BORROWER'S ACTUAL PAYMENT SCHEDULE</h3>
-    <p>The following calendar is provided solely to illustrate how financed fees and daily interest may affect repayment. It is not an offer, approval, promise, or statement of the Borrower's actual loan terms. The Borrower's binding Principal Amount, annual interest rate, Funding Date, payment frequency, payment amounts, fees, and due dates are those stated elsewhere in the completed Agreement and Payment Schedule.</p>
-    <p><strong>Example assumptions:</strong></p>
-    <ul>
-      <li>{funding_example_disbursement_label}: $500.00</li>
-      <li>Financed service/cosigner fee: 70% of $500.00 = $350.00</li>
-      <li>Example Principal Amount: $500.00 + $350.00 = $850.00</li>
-      <li>Example annual interest rate: 35.00%</li>
-      <li>Example daily periodic rate: 35.00% ÷ 365 = 0.095890% per day</li>
-      <li>Example payment frequency: every 14 days (biweekly)</li>
-      <li>Number of example payments: 6</li>
-      <li>Example first payment date: 2026-08-07</li>
-      <li>Calculation method used for this illustration: interest for each period equals the opening outstanding principal multiplied by 35% ÷ 365 multiplied by 14 days. Each payment includes approximately one-sixth of principal plus the interest accrued for that period. Rounding is to the nearest cent.</li>
-    </ul>
-    <div class="table-wrap">
-      <table class="schedule example">
-        <thead>
-          <tr>
-            <th>Payment</th><th>Due Date</th><th>Days</th><th>Opening Balance</th><th>Interest</th><th>Principal</th><th>Total Payment</th><th>Closing Balance</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr><td>1</td><td>2026-08-07</td><td>14</td><td>$850.00</td><td>$11.41</td><td>$141.67</td><td>$153.08</td><td>$708.33</td></tr>
-          <tr><td>2</td><td>2026-08-21</td><td>14</td><td>$708.33</td><td>$9.51</td><td>$141.67</td><td>$151.18</td><td>$566.66</td></tr>
-          <tr><td>3</td><td>2026-09-04</td><td>14</td><td>$566.66</td><td>$7.61</td><td>$141.67</td><td>$149.28</td><td>$424.99</td></tr>
-          <tr><td>4</td><td>2026-09-18</td><td>14</td><td>$424.99</td><td>$5.71</td><td>$141.67</td><td>$147.38</td><td>$283.32</td></tr>
-          <tr><td>5</td><td>2026-10-02</td><td>14</td><td>$283.32</td><td>$3.80</td><td>$141.67</td><td>$145.47</td><td>$141.65</td></tr>
-          <tr><td>6</td><td>2026-10-16</td><td>14</td><td>$141.65</td><td>$1.90</td><td>$141.65</td><td>$143.55</td><td>$0.00</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p><strong>Example totals:</strong></p>
-    <ul>
-      <li>{funding_example_disbursement_total_label}: $500.00</li>
-      <li>Financed 70% service/cosigner fee: $350.00</li>
-      <li>Total example Principal Amount: $850.00</li>
-      <li>Total example interest over the six scheduled periods: $39.94</li>
-      <li>Total of the six example payments: $889.94</li>
-    </ul>
-    <p class="important"><strong>IMPORTANT: THIS IS AN EXAMPLE ONLY.</strong> Actual interest is calculated daily on the actual outstanding balance and may differ if the actual Funding Date, due dates, number of elapsed days, payment frequency, payment amount, payment timing, fees, missed payments, deferrals, returned payments, or prepayments differ. The actual completed Payment Schedule controls.</p>
-  </section>
 
   <h2>Special Remarks</h2>
   <p>The Borrower has the right to pay off the totality or part of his debt before the due date without notice or without incurring any early payment penalty.</p>

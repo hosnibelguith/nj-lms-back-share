@@ -85,7 +85,7 @@ class LoanAgreementChannelTests(TestCase):
         self.assertIn("MohawkLoans", arrive)
         self.assertIn("PRE-AUTHORIZED DEBIT (PAD) AGREEMENT", landing)
         self.assertIn("PRE-AUTHORIZED DEBIT (PAD) AGREEMENT", arrive)
-        self.assertEqual(AGREEMENT_VERSION, "mohawk-channel-v2")
+        self.assertEqual(AGREEMENT_VERSION, "mohawk-schedule-v3")
         self.assertEqual(Contract.AGREEMENT_VERSION, AGREEMENT_VERSION)
 
     def test_arrive_application_id_uses_arrive_copy_even_if_source_is_organic(self):
@@ -113,3 +113,80 @@ class LoanAgreementChannelTests(TestCase):
         self.assertEqual(contract.agreement_version, AGREEMENT_VERSION)
         self.assertIn("Landing", contract.agreement_text)
         self.assertIn("Bank Account Funding", contract.agreement_text)
+
+
+from unittest.mock import patch
+from django.utils import timezone
+from rest_framework.test import APITestCase
+from accounts.models import User, Lender
+from loans.models import Payment
+from contracts.pdf import build_signed_contract_pdf
+
+
+class ContractDownloadTests(APITestCase):
+    def setUp(self):
+        lender = Lender.default()
+        self.user = User.objects.create_user(email='download@example.com', password='test', user_type='customer', lender=lender)
+        self.customer = Customer.objects.create(portal_user=self.user, lender=lender, email=self.user.email,
+            first_name='Test', last_name='Customer', banking_verified=True)
+        self.loan = Loan.objects.create(customer=self.customer, principal=500, fee=100, total_amount=600,
+            balance=600, status='pending_signature', is_active=True)
+        self.payment = Payment.objects.create(loan=self.loan, amount=Decimal('600.00'), scheduled_date='2030-03-04', status='unscheduled')
+        self.contract = Contract.objects.create(customer=self.customer, loan=self.loan, status='signed',
+            agreement_text=render_loan_agreement(self.customer, self.loan), signed_date=timezone.now(),
+            typed_name='Test Customer', signer_email=self.customer.email)
+        self.url = f'/api/portal/me/contracts/{self.contract.id}/download/'
+        self.client.force_authenticate(self.user)
+
+    def test_customer_downloads_frozen_pdf(self):
+        frozen = self.contract.agreement_text
+        self.payment.scheduled_date = '2031-05-06'
+        self.payment.amount = 999
+        self.payment.save()
+        self.loan.principal = 999
+        self.loan.save()
+        with patch('contracts.pdf.build_signed_contract_pdf', wraps=build_signed_contract_pdf) as render:
+            response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+        self.assertIn('attachment;', response['Content-Disposition'])
+        self.assertEqual(response['Cache-Control'], 'private, no-store')
+        self.assertTrue(response.content.startswith(b'%PDF-'))
+        self.assertEqual(render.call_args.args[0].agreement_text, frozen)
+        self.assertIn('2030-03-04', frozen)
+        self.assertNotIn('2031-05-06', frozen)
+        self.assertNotIn('ILLUSTRATIVE', frozen)
+
+    def test_other_customer_cannot_download(self):
+        other = User.objects.create_user(email='other@example.com', user_type='customer', lender=self.user.lender)
+        Customer.objects.create(email=other.email, portal_user=other, lender=self.user.lender)
+        self.client.force_authenticate(other)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_anonymous_cannot_download(self):
+        self.client.force_authenticate(None)
+        self.assertIn(self.client.get(self.url).status_code, (401, 403))
+
+    def test_draft_cannot_download(self):
+        self.contract.status = 'draft'
+        self.contract.save()
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+
+    def test_signing_requires_actual_schedule(self):
+        self.contract.delete()
+        self.payment.delete()
+        response = self.client.post('/api/portal/me/sign-contract/', {
+            'typed_name': 'Test Customer', 'accepted_terms': True, 'accepted_credit_check': True,
+            'accepted_banking_review': True, 'accepted_electronic_signature': True,
+        }, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('repayment schedule', response.data['error'])
+        self.assertFalse(Contract.objects.filter(loan=self.loan, status='signed').exists())
+
+    def test_cancelled_and_fee_rows_are_not_contract_installments(self):
+        Payment.objects.create(loan=self.loan, amount=999, scheduled_date='2031-01-01', status='cancelled')
+        Payment.objects.create(loan=self.loan, amount=50, scheduled_date='2031-02-01', type='nsf_fee')
+        html = render_loan_agreement(self.customer, self.loan)
+        self.assertIn('2030-03-04', html)
+        self.assertNotIn('2031-01-01', html)
+        self.assertNotIn('2031-02-01', html)

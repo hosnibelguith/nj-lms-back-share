@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 
 import requests
@@ -481,7 +482,8 @@ def _is_mfa_awaiting_error(sync_error: str) -> bool:
     """203 / SecurityChallenges cannot be completed by a server-side GAD re-pull."""
     text = sync_error or ''
     compact = text.lower().replace('_', '').replace(' ', '')
-    return 'securitychallenge' in compact or 'security challenge' in text.lower()
+    return ('securitychallenge' in compact or 'security challenge' in text.lower()
+            or bool(re.search(r'"HttpStatusCode"\s*:\s*203\b', text, re.IGNORECASE)))
 
 
 def _is_terminal_flinks_failure(reason: str) -> bool:
@@ -539,9 +541,10 @@ def unsynced_ibv_safety_net_targets(*, now_value=None):
 
 def _mark_awaiting_flinks_webhook(connection, reason: str) -> None:
     """Keep IBV open after a pull timeout so webhook / Mohawk can complete it."""
-    message = (
-        f'Flinks pull timed out; awaiting GetAccountsDetail webhook. ({reason})'
-    )[:2000]
+    prefix = ('Bank security challenge requires customer action.'
+              if _is_mfa_awaiting_error(reason)
+              else 'Flinks pull timed out; awaiting GetAccountsDetail webhook.')
+    message = f'{prefix} ({reason})'[:2000]
     customer = getattr(connection, 'customer', None)
     if customer is not None and customer.banking_verified and not customer.ibv_refill_requested:
         connection.sync_status = 'synced'
@@ -574,10 +577,10 @@ def _connection_has_transactions(connection) -> bool:
 
 def _complete_ibv_from_existing_data(connection, customer) -> bool:
     """Finish IBV when this LoginId was already fetched (exists already / reconnect)."""
-    if connection.accounts.exists() and _connection_has_transactions(connection):
-        return _mark_banking_success(connection, customer)
     if customer.ibv_refill_requested:
         return False
+    if connection.accounts.exists() and _connection_has_transactions(connection):
+        return _mark_banking_success(connection, customer)
     from banking.repair import apply_synced_ibv_repair, find_repairable_synced_ibv
 
     plan = find_repairable_synced_ibv(
@@ -592,6 +595,9 @@ def _complete_ibv_from_existing_data(connection, customer) -> bool:
 
 def _try_complete_ibv_from_mohawk_event(connection) -> bool:
     """If Mohawk already posted analysis for this login, finish IBV without Flinks pull."""
+    customer = getattr(connection, 'customer', None)
+    if customer is not None and customer.ibv_refill_requested:
+        return False
     from banking.models import BankingAnalysisEvent
     from banking.webhooks import (
         _apply_primary_eft_account,
@@ -800,17 +806,31 @@ def apply_flinks_accounts_detail(connection, accounts_json) -> bool:
     return _mark_banking_success(connection, customer, flinks_email, flinks_phone, flinks_name)
 
 
+def login_retired_for_fresh_ibv(connection) -> bool:
+    """A previous LoginId must not be re-pulled once a new connect is required.
+
+    Decline, expiry, renewal, and a staff IBV request retire the old login.
+    The customer may connect a different bank. Only a new active LoginId is pulled.
+    """
+    customer = getattr(connection, 'customer', None)
+    if customer is None or not customer.ibv_refill_requested:
+        return False
+    return not connection.is_active
+
+
 def pending_ibv_repull_targets(*, since=None, customer_id=None, include_syncing=False):
     """Latest Flinks LoginId per customer that still needs IBV.
 
     Includes Arrive and landing-page customers — source is not filtered.
     Arrive is only the embed channel; GAD still uses the stored Flinks LoginId.
 
-    Includes failed / pending (and inactive post-reapply) connections, plus
-    verified files that never received Flinks holder email/name (Arrive IBV
-    completed from Mohawk analysis). Skips verified files that already have
-    IBV identity. Skips manual void-cheque rows. Currently ``syncing`` rows
-    are skipped unless ``include_syncing`` so we do not double-queue a live pull.
+    Includes failed / pending connections, including an inactive row from a
+    stuck first connect. A login retired for a fresh IBV (declined, expired,
+    renewal, or staff request) is skipped so the old bank is not reused.
+    Verified files that never received Flinks holder email/name are included.
+    Skips verified files that already have IBV identity. Skips manual
+    void-cheque rows. Currently ``syncing`` rows are skipped unless
+    ``include_syncing`` so we do not double-queue a live pull.
     """
     from django.db.models import Exists, OuterRef, Q
     from loans.models import Loan
@@ -846,9 +866,12 @@ def pending_ibv_repull_targets(*, since=None, customer_id=None, include_syncing=
     seen = set()
     targets = []
     for connection in qs.order_by('-created_at', '-id'):
+        if connection.customer_id in seen:
+            continue
         if not str(connection.login_id or '').strip():
             continue
-        if connection.customer_id in seen:
+        if login_retired_for_fresh_ibv(connection):
+            seen.add(connection.customer_id)
             continue
         seen.add(connection.customer_id)
         targets.append(connection)
@@ -872,6 +895,11 @@ def queue_flinks_gad_repull(
         raise ValueError('Only Flinks connections support GetAccountsDetail re-pull.')
     if not str(connection.login_id or '').strip():
         raise ValueError('Connection has no Flinks LoginId to re-pull.')
+    if login_retired_for_fresh_ibv(connection):
+        raise ValueError(
+            'This Flinks LoginId was retired. The customer must connect again '
+            'so the latest bank account can be pulled.'
+        )
 
     customer = connection.customer
     missing_identity = portal_missing_flinks_identity(customer)
@@ -1172,7 +1200,7 @@ def send_banking_retry_email(customer_id, failure_reason=''):
 
 
 @shared_task(bind=True, autoretry_for=(Exception,), retry_kwargs={'max_retries': 3, 'countdown': 30})
-def fetch_flinks_accounts_only(self, connection_id):
+def fetch_flinks_accounts_only(self, connection_id, *, most_recent_cached=FLINKS_MOST_RECENT_CACHED):
     """
     Fetch accounts and transactions from Flinks and sync them to DB.
     """
@@ -1232,13 +1260,13 @@ def fetch_flinks_accounts_only(self, connection_id):
             customer.id,
             connection.id,
             mask_identifier(login_id),
-            FLINKS_MOST_RECENT_CACHED,
+            most_recent_cached,
         )
         return requests.post(
             auth_url,
             json={
                 'LoginId': str(login_id),
-                'MostRecentCached': FLINKS_MOST_RECENT_CACHED,
+                'MostRecentCached': most_recent_cached,
             },
             headers=headers,
             timeout=FLINKS_HTTP_TIMEOUT,

@@ -104,6 +104,9 @@ class FinancialAnalysisReportSerializer(serializers.ModelSerializer):
 
 
 class CustomerPortalBankingStatusSerializer(serializers.Serializer):
+    requires_bank_action = serializers.BooleanField(default=False)
+    ibv_policy = serializers.CharField()
+    can_skip_ibv = serializers.BooleanField(default=False)
     banking_verified = serializers.BooleanField()
     onboarding_stage = serializers.CharField()
     has_connection = serializers.BooleanField()

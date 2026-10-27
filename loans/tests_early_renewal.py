@@ -6,12 +6,11 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from accounts.models import Customer, CustomerDocument, GlobalSetting, User
+from accounts.models import Customer, CustomerDocument, User
 from communications.models import Communication, CommunicationTemplate
 from loans.models import CollectionPayment, FundedPayment, Loan, LoanFormula, Payment
 from loans.renewal import (
     EARLY_RENEWAL_TEMPLATE_NAME,
-    SETTING_SHORT_MAX_REMAINING,
     early_renewal_ineligible_reason,
     early_renewal_offer,
     is_early_renewal_eligible,
@@ -37,8 +36,17 @@ class EarlyRenewalTests(APITestCase):
             full_name="Renewal Customer",
             user_type="customer",
         )
+        lender = self.staff.effective_lender
+        lender.renewals_enabled = True
+        lender.renewal_max_remaining_payments = 2
+        lender.renewal_min_repayment_percent = Decimal("1.00")
+        lender.renewal_stop_payment_policy = "block"
+        lender.renewal_processing_policy = "block"
+        lender.renewal_history_scope = "current_loan"
+        lender.save()
         self.customer = Customer.objects.create(
             portal_user=self.portal_user,
+            lender=lender,
             first_name="Renewal",
             last_name="Customer",
             email="renewal-customer@example.com",
@@ -91,9 +99,18 @@ class EarlyRenewalTests(APITestCase):
                 scheduled_date=timezone.localdate() + timedelta(days=14 * (index + 1)),
                 status="scheduled",
             )
+        Payment.objects.create(
+            loan=loan,
+            amount=LoanService.money(loan.principal * Decimal("0.01")),
+            scheduled_date=timezone.localdate(),
+            status="completed",
+            processed_at=timezone.now(),
+        )
         return loan
 
     def test_short_loan_eligible_only_with_one_payment_left(self):
+        self.customer.lender.renewal_max_remaining_payments = 1
+        self.customer.lender.save(update_fields=["renewal_max_remaining_payments"])
         short_two = self._active_loan(balance=Decimal("100.00"), remaining=2)
         self.assertFalse(is_early_renewal_eligible(short_two))
         self.assertIn("1 payment left", early_renewal_ineligible_reason(short_two))
@@ -124,10 +141,14 @@ class EarlyRenewalTests(APITestCase):
         self.assertTrue(is_early_renewal_eligible(by_duration))
 
     def test_remaining_window_is_adjustable_via_settings(self):
+        lender = self.customer.lender
+        lender.renewal_max_remaining_payments = 1
+        lender.save(update_fields=["renewal_max_remaining_payments"])
         short_two = self._active_loan(balance=Decimal("100.00"), remaining=2)
         self.assertFalse(is_early_renewal_eligible(short_two))
 
-        GlobalSetting.objects.create(key=SETTING_SHORT_MAX_REMAINING, value="2")
+        lender.renewal_max_remaining_payments = 2
+        lender.save(update_fields=["renewal_max_remaining_payments"])
         self.assertTrue(is_early_renewal_eligible(short_two))
 
     def test_ineligible_with_three_payments_pending_stopped_or_arrive(self):
@@ -157,35 +178,15 @@ class EarlyRenewalTests(APITestCase):
         self.customer.save(update_fields=["source", "updated_at"])
         self.assertIsNone(LoanService.early_renewal_offer_for_customer(self.customer))
 
-    def test_dirty_payment_history_blocks_automatic_eligibility(self):
+    def test_stop_payment_blocks_when_the_owner_blocks_it(self):
         nsf = Payment.objects.create(
             loan=self.loan,
             amount=Decimal("50.00"),
             scheduled_date=timezone.localdate() - timedelta(days=14),
             status="nsf",
         )
-        self.assertFalse(is_early_renewal_eligible(self.loan))
-        nsf.delete()
         self.assertTrue(is_early_renewal_eligible(self.loan))
-
-        failed = Payment.objects.create(
-            loan=self.loan,
-            amount=Decimal("50.00"),
-            scheduled_date=timezone.localdate() - timedelta(days=7),
-            status="failed",
-            failure_reason="Payment failed",
-        )
-        self.assertFalse(is_early_renewal_eligible(self.loan))
-        failed.delete()
-
-        returned = CollectionPayment.objects.create(
-            loan=self.loan,
-            amount=Decimal("50.00"),
-            status="returned",
-            failure_reason="NSF",
-        )
-        self.assertFalse(is_early_renewal_eligible(self.loan))
-        returned.delete()
+        nsf.delete()
 
         stop_pay = CollectionPayment.objects.create(
             loan=self.loan,
@@ -194,8 +195,60 @@ class EarlyRenewalTests(APITestCase):
             failure_reason="EftFailedStopPayment",
         )
         self.assertFalse(is_early_renewal_eligible(self.loan))
-        stop_pay.delete()
+        self.customer.lender.renewal_stop_payment_policy = "allow"
+        self.customer.lender.save(update_fields=["renewal_stop_payment_policy"])
         self.assertTrue(is_early_renewal_eligible(self.loan))
+        stop_pay.delete()
+
+    def test_renewal_settles_at_payoff_today_not_unearned_schedule_interest(self):
+        self.loan.status = "paid_off"
+        self.loan.save(update_fields=["status", "updated_at"])
+        funded = self._active_loan(
+            balance=Decimal("883.09"),
+            remaining=2,
+            formula=self.long_formula,
+        )
+        collected = funded.payments.get(status="completed").amount
+        funded.fee = Decimal("383.09")
+        funded.total_amount = Decimal("883.09")
+        funded.balance = Decimal("883.09") - collected
+        funded.funded_at = timezone.now()
+        funded.save(update_fields=["fee", "total_amount", "balance", "funded_at", "updated_at"])
+        payoff, unused = LoanService.payoff_today_amount(funded)
+        self.assertIsNotNone(payoff)
+        self.assertGreater(unused, Decimal("0.00"))
+        self.assertLess(payoff, funded.balance)
+
+        self.customer.requested_loan_amount = Decimal("1500.00")
+        self.customer.save(update_fields=["requested_loan_amount", "updated_at"])
+        offer = early_renewal_offer(funded)
+        self.assertEqual(Decimal(offer["old_balance"]), payoff)
+        self.assertEqual(Decimal(offer["amount_deducted"]), payoff)
+        self.assertEqual(Decimal(offer["net_to_client"]), Decimal("1500.00") - payoff)
+        new_loan = LoanService.start_early_renewal(self.customer, user=self.staff)
+        new_loan.status = "pending_funding"
+        # Mandatory renewal IBV is completed before funding.
+        new_loan.customer.banking_verified = True
+        new_loan.customer.save(update_fields=["banking_verified"])
+        new_loan.contract_signed_at = timezone.now()
+        new_loan.save(update_fields=["status", "contract_signed_at", "updated_at"])
+        self.customer.contract_completed = True
+        self.customer.save(update_fields=["contract_completed", "updated_at"])
+
+        funded_new = LoanService.fund_loan(new_loan, method="eft", user=self.staff)
+        funded.refresh_from_db()
+        funded_new.refresh_from_db()
+        self.customer.refresh_from_db()
+        sent = FundedPayment.objects.get(loan=funded_new)
+
+        self.assertEqual(funded_new.renewal_payoff_amount, payoff)
+        self.assertEqual(sent.amount, Decimal("1500.00") - payoff)
+        self.assertEqual(funded.status, "paid_off")
+        self.assertEqual(funded.balance, Decimal("0.00"))
+        self.assertEqual(self.customer.status, "active")
+        self.assertTrue(
+            funded.payments.filter(notes__contains="Unused daily interest forgiven").exists()
+        )
 
     def test_offer_shows_new_amount_remaining_deducted_and_net(self):
         offer = early_renewal_offer(self.loan)
@@ -205,23 +258,60 @@ class EarlyRenewalTests(APITestCase):
         self.assertEqual(offer["remaining_balance"], "100.00")
         self.assertEqual(offer["amount_deducted"], "100.00")
         self.assertEqual(offer["net_to_client"], "400.00")
-        self.assertEqual(offer["window"], "long")
+        self.assertEqual(offer["window"], "configured")
         self.assertEqual(offer["max_remaining"], 2)
 
-    def test_start_early_renewal_keeps_old_loan_and_ibv(self):
+    def test_staff_chooses_the_renewal_amount(self):
+        self.customer.requested_loan_amount = Decimal("2000.00")
+        self.customer.save(update_fields=["requested_loan_amount", "updated_at"])
+
+        missing = self.client.post(
+            f"/api/loans/{self.loan.id}/start-early-renewal/",
+            {},
+            format="json",
+        )
+        self.assertEqual(missing.status_code, 400, missing.data)
+        self.assertIn("choose", missing.data["error"].lower())
+        self.assertFalse(self.customer.loans.exclude(pk=self.loan.pk).exists())
+
+        chosen = self.client.post(
+            f"/api/loans/{self.loan.id}/start-early-renewal/",
+            {"requested_amount": "1200.00"},
+            format="json",
+        )
+        self.assertEqual(chosen.status_code, 201, chosen.data)
+        new_loan = Loan.objects.get(pk=chosen.data["id"])
+        self.assertEqual(new_loan.principal, Decimal("1200.00"))
+        self.customer.refresh_from_db()
+        self.assertEqual(self.customer.requested_loan_amount, Decimal("1200.00"))
+
+    def test_start_early_renewal_keeps_old_loan_and_requires_new_ibv(self):
+        from banking.models import BankConnection
+
         self.customer.source = Customer.SOURCE_ORGANIC
         self.customer.banking_verified = True
         self.customer.save(update_fields=["source", "banking_verified", "updated_at"])
+        old_connection = BankConnection.objects.create(
+            customer=self.customer,
+            login_id="old-renewal-login",
+            provider="flinks",
+            is_active=True,
+            sync_status="synced",
+        )
 
         new_loan = LoanService.start_early_renewal(self.customer, user=self.staff)
         self.loan.refresh_from_db()
         self.customer.refresh_from_db()
+        old_connection.refresh_from_db()
 
         self.assertEqual(self.loan.status, "active")
+        self.assertEqual(self.customer.status, "refinances")
         self.assertEqual(new_loan.previous_loan_id, self.loan.id)
         self.assertEqual(new_loan.principal, Decimal("500.00"))
-        self.assertEqual(new_loan.status, "pending_signature")
-        self.assertTrue(self.customer.banking_verified)
+        self.assertEqual(new_loan.status, "ibv_pending")
+        self.assertFalse(self.customer.banking_verified)
+        self.assertTrue(self.customer.ibv_refill_requested)
+        self.assertFalse(old_connection.is_active)
         self.assertFalse(self.customer.contract_completed)
         self.assertFalse(new_loan.contract_signed)
 
@@ -249,6 +339,9 @@ class EarlyRenewalTests(APITestCase):
             pending.status = "pending"
             pending.save(update_fields=["status"])
         new_loan.status = "pending_funding"
+        # Mandatory renewal IBV is completed before funding.
+        new_loan.customer.banking_verified = True
+        new_loan.customer.save(update_fields=["banking_verified"])
         new_loan.contract_signed_at = timezone.now()
         new_loan.save(update_fields=["status", "contract_signed_at", "updated_at"])
         self.customer.contract_completed = True
@@ -265,6 +358,8 @@ class EarlyRenewalTests(APITestCase):
         self.assertEqual(funded.renewal_payoff_amount, Decimal("100.00"))
         self.assertEqual(self.loan.status, "paid_off")
         self.assertEqual(self.loan.balance, Decimal("0.00"))
+        self.customer.refresh_from_db()
+        self.assertEqual(self.customer.status, "active")
         self.assertFalse(self.loan.payments.filter(status="scheduled").exists())
         if processing:
             pending.refresh_from_db()
@@ -317,6 +412,9 @@ class EarlyRenewalTests(APITestCase):
             pending.status = "pending"
             pending.save(update_fields=["status"])
         new_loan.status = "pending_funding"
+        # Mandatory renewal IBV is completed before funding.
+        new_loan.customer.banking_verified = True
+        new_loan.customer.save(update_fields=["banking_verified"])
         new_loan.contract_signed_at = timezone.now()
         new_loan.bank_account = account
         new_loan.collections_account = account
@@ -347,6 +445,9 @@ class EarlyRenewalTests(APITestCase):
     def test_webhook_completed_does_not_double_payoff(self):
         new_loan = LoanService.start_early_renewal(self.customer, user=self.staff)
         new_loan.status = "pending_funding"
+        # Mandatory renewal IBV is completed before funding.
+        new_loan.customer.banking_verified = True
+        new_loan.customer.save(update_fields=["banking_verified"])
         new_loan.contract_signed_at = timezone.now()
         new_loan.save(update_fields=["status", "contract_signed_at", "updated_at"])
         self.customer.contract_completed = True

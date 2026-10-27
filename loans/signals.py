@@ -1,7 +1,40 @@
 # loans/signals.py
-from django.db.models.signals import post_save, pre_save
+from django.db.models.signals import post_save, pre_save, post_delete
 from django.dispatch import receiver
-from .models import Loan, Payment
+from .models import Loan, Payment, CollectionPayment, LoanCharge
+
+
+@receiver(post_save, sender=Loan)
+@receiver(post_save, sender=Payment)
+@receiver(post_save, sender=CollectionPayment)
+@receiver(post_save, sender=LoanCharge)
+def persist_accounting(sender, instance, raw=False, **kwargs):
+    if raw:
+        return
+    from .accounting import sync_account_entries
+    sync_account_entries(instance.pk if sender is Loan else instance.loan_id, using=kwargs.get('using'))
+
+
+@receiver(post_save, sender=Loan)
+@receiver(post_save, sender=Payment)
+@receiver(post_save, sender=CollectionPayment)
+@receiver(post_save, sender=LoanCharge)
+@receiver(post_delete, sender=Payment)
+def reconcile_schedule_after_commit(sender, instance, raw=False, **kwargs):
+    """Close fully paid loans and true up flat-interest schedules once per transaction."""
+    if raw:
+        return
+    from .services import LoanService
+    LoanService.schedule_loan_true_up(
+        instance.pk if sender is Loan else instance.loan_id, using=kwargs.get('using') or 'default'
+    )
+
+
+@receiver(post_delete, sender=Payment)
+def retain_deleted_receipt_history(sender, instance, **kwargs):
+    from .accounting import sync_account_entries
+    if Loan.objects.filter(pk=instance.loan_id).exists():
+        sync_account_entries(instance.loan_id, using=kwargs.get('using'))
 
 
 @receiver(post_save, sender=Loan)
@@ -74,6 +107,10 @@ def loan_status_changed(sender, instance, **kwargs):
                             f'to {instance.get_status_display()} by {actor}.'
                         )
 
+                    reason = (getattr(instance, '_status_reason', '') or '').strip()
+                    if instance.status == 'stopped' and reason:
+                        description = f'{description} Reason: {reason}'
+
                     ActivityHistory.objects.create(
                         customer=instance.customer,
                         loan=instance,
@@ -86,6 +123,11 @@ def loan_status_changed(sender, instance, **kwargs):
                             'previous_status': old_instance.status,
                             'new_status': instance.status,
                             'actor': actor,
+                            **(
+                                {'reason': (getattr(instance, '_status_reason', '') or '').strip()}
+                                if instance.status == 'stopped' and (getattr(instance, '_status_reason', '') or '').strip()
+                                else {}
+                            ),
                         },
                     )
 

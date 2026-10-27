@@ -85,8 +85,8 @@ class BankingConnectTests(TestCase):
 
         connection_a = BankConnection.objects.get(customer=self.customer_a)
         connection_b = BankConnection.objects.get(customer=self.customer_b)
-        mocked_a.assert_called_once_with(str(connection_a.id))
-        mocked_b.assert_called_once_with(str(connection_b.id))
+        mocked_a.assert_called_once_with(str(connection_a.id), most_recent_cached=True)
+        mocked_b.assert_called_once_with(str(connection_b.id), most_recent_cached=True)
 
     def test_connect_reuses_existing_synced_ibv_for_same_login(self):
         loan = Loan.objects.create(
@@ -1736,7 +1736,7 @@ class FlinksWebhookAndTimeoutTests(TestCase):
         self.customer.refresh_from_db()
         self.assertEqual(self.connection.sync_status, 'pending')
         self.assertEqual(self.connection.attempted_syncs, 1)
-        self.assertIn('awaiting GetAccountsDetail webhook', self.connection.sync_error)
+        self.assertIn('security challenge requires customer action', self.connection.sync_error)
         self.assertFalse(self.customer.banking_verified)
         self.assertFalse(
             ActivityHistory.objects.filter(
@@ -2531,6 +2531,58 @@ class FlinksGadAutoRepullTests(TestCase):
         self.assertTrue(activity.metadata.get('automated'))
         self.assertTrue(activity.metadata.get('inline'))
         self.assertEqual(activity.metadata.get('trigger'), 'pending_ibv')
+
+    def test_safety_net_skips_retired_login_after_fresh_ibv_request(self):
+        self.connection.is_active = False
+        self.connection.sync_status = 'failed'
+        self.connection.sync_error = 'A new Flinks login is required before this application.'
+        self.connection.attempted_syncs = 1
+        self.connection.save(
+            update_fields=[
+                'is_active',
+                'sync_status',
+                'sync_error',
+                'attempted_syncs',
+                'updated_at',
+            ]
+        )
+        self.customer.ibv_refill_requested = True
+        self.customer.save(update_fields=['ibv_refill_requested', 'updated_at'])
+        self._age_connection()
+
+        self.assertEqual(tasks.unsynced_ibv_safety_net_targets(), [])
+        with patch('banking.tasks.fetch_flinks_accounts_only.apply') as applied:
+            result = tasks.repull_recent_unsynced_ibv()
+        self.assertEqual(result['queued'], 0)
+        applied.assert_not_called()
+        with self.assertRaises(ValueError):
+            tasks.queue_flinks_gad_repull(self.connection, trigger='pending_ibv', inline=True)
+
+    def test_safety_net_pulls_new_login_while_refill_is_open(self):
+        self.connection.is_active = False
+        self.connection.sync_status = 'failed'
+        self.connection.save(update_fields=['is_active', 'sync_status', 'updated_at'])
+        fresh = BankConnection.objects.create(
+            customer=self.customer,
+            login_id=str(uuid4()),
+            provider='flinks',
+            is_active=True,
+            sync_status='pending',
+            attempted_syncs=1,
+            sync_error='Flinks pull timed out; awaiting GetAccountsDetail webhook.',
+        )
+        self.customer.ibv_refill_requested = True
+        self.customer.save(update_fields=['ibv_refill_requested', 'updated_at'])
+        BankConnection.objects.filter(id=fresh.id).update(
+            updated_at=timezone.now() - timedelta(minutes=3),
+        )
+        fresh.refresh_from_db()
+
+        with patch('banking.tasks.fetch_flinks_accounts_only.apply') as applied:
+            result = tasks.repull_recent_unsynced_ibv()
+
+        self.assertEqual(result['queued'], 1)
+        applied.assert_called_once_with(args=[str(fresh.id)])
 
     def test_safety_net_skips_live_syncing_but_retries_stale_syncing(self):
         self.connection.sync_status = 'syncing'

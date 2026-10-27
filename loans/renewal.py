@@ -1,50 +1,21 @@
 """Early renewal eligibility and net-disbursement math.
 
-Landing/organic collecting loans with a clean payment history can open a new
-loan near the end of the current term. At funding, the old balance is taken
-from the new principal so the client only receives the difference.
+Each lender configures renewal rules on Owner Settings. Eligibility is
+calculated when it is needed. It is not stored as its own customer status.
 
-Remaining-payment window (automatic eligibility)
------------------------------------------------
-Eligible remaining installments are 1 through ``max_remaining`` inclusive.
-
-``max_remaining`` is:
-  * long-loan value (default **2**) when the loan is longer or larger:
-      original planned payments >= 6
-      OR duration days >= 84  (6 x 14-day bi-weekly)
-      OR principal >= $1000
-  * short-loan value (default **1**) otherwise
-
-Typical $500 / 4-pay loans therefore qualify on the last payment only.
-6+ payment or $1000+ loans qualify with 1 or 2 remaining.
-
-Adjust without a code change via GlobalSetting:
-  EARLY_RENEWAL_SHORT_MAX_REMAINING     default 1
-  EARLY_RENEWAL_LONG_MAX_REMAINING      default 2
-  EARLY_RENEWAL_LONG_MIN_PAYMENTS       default 6
-  EARLY_RENEWAL_LONG_MIN_DURATION_DAYS  default 84
-  EARLY_RENEWAL_LONG_MIN_PRINCIPAL      default 1000.00
-
-To restore “any loan with 1 or 2 remaining”:
-  set SHORT_MAX_REMAINING=2 (or LONG_MIN_PAYMENTS=1, LONG_MIN_DURATION_DAYS=0,
-  LONG_MIN_PRINCIPAL=0).
-
-Clean history (automatic eligibility)
--------------------------------------
-No missed, NSF, returned, failed, or stop payment on the current loan.
-Pending/processing collections also block until they settle.
+At funding, the previous loan's payoff today is withheld from the new
+principal. Processing collections are not treated as received. A later
+return stays on the previous loan.
 """
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from accounts.models import Customer
 from loans.models import Loan
 
 
-REMAINING_PAYMENT_STATUSES = ('scheduled', 'unscheduled')
-DIRTY_PAYMENT_STATUSES = ('nsf', 'failed')
-DIRTY_COLLECTION_STATUSES = ('failed', 'returned', 'rejected')
+REMAINING_PAYMENT_STATUSES = ('scheduled', 'unscheduled', 'pending')
 IN_PROGRESS_APPLICATION_STATUSES = (
     'ibv_pending',
     'pending',
@@ -53,18 +24,7 @@ IN_PROGRESS_APPLICATION_STATUSES = (
     'pending_funding',
 )
 EARLY_RENEWAL_TEMPLATE_NAME = 'Early Renewal Offer'
-
-SETTING_SHORT_MAX_REMAINING = 'EARLY_RENEWAL_SHORT_MAX_REMAINING'
-SETTING_LONG_MAX_REMAINING = 'EARLY_RENEWAL_LONG_MAX_REMAINING'
-SETTING_LONG_MIN_PAYMENTS = 'EARLY_RENEWAL_LONG_MIN_PAYMENTS'
-SETTING_LONG_MIN_DURATION_DAYS = 'EARLY_RENEWAL_LONG_MIN_DURATION_DAYS'
-SETTING_LONG_MIN_PRINCIPAL = 'EARLY_RENEWAL_LONG_MIN_PRINCIPAL'
-
-DEFAULT_SHORT_MAX_REMAINING = 1
-DEFAULT_LONG_MAX_REMAINING = 2
-DEFAULT_LONG_MIN_PAYMENTS = 6
-DEFAULT_LONG_MIN_DURATION_DAYS = 84
-DEFAULT_LONG_MIN_PRINCIPAL = Decimal('1000.00')
+MIN_COMPLETED_PAYMENTS = 1
 
 
 def money(value) -> Decimal:
@@ -75,68 +35,50 @@ def money(value) -> Decimal:
     return LoanService.money(value)
 
 
-def _setting_raw(key, default):
-    from accounts.models import GlobalSetting
+def renewal_rules(lender=None) -> dict:
+    """Owner renewal settings for one lender, with safe defaults."""
+    if lender is None:
+        from accounts.models import Lender
 
-    raw = GlobalSetting.get_value(key, default)
-    if raw is None or str(raw).strip() == '':
-        return default
-    return str(raw).strip()
-
-
-def _setting_int(key, default: int, *, minimum=0, maximum=52) -> int:
+        lender = Lender.default()
+    max_remaining = int(getattr(lender, 'renewal_max_remaining_payments', 1) or 1)
+    if max_remaining not in (1, 2):
+        max_remaining = 1
     try:
-        value = int(_setting_raw(key, str(default)))
-    except (TypeError, ValueError):
-        return default
-    return max(minimum, min(value, maximum))
-
-
-def _setting_decimal(key, default: Decimal) -> Decimal:
-    try:
-        value = money(_setting_raw(key, str(default)))
-    except (TypeError, ValueError, InvalidOperation):
-        return money(default)
-    if value < 0:
-        return money(default)
-    return value
-
-
-def remaining_window_settings() -> dict:
-    short_max = _setting_int(
-        SETTING_SHORT_MAX_REMAINING,
-        DEFAULT_SHORT_MAX_REMAINING,
-        minimum=1,
-        maximum=12,
-    )
-    long_max = _setting_int(
-        SETTING_LONG_MAX_REMAINING,
-        DEFAULT_LONG_MAX_REMAINING,
-        minimum=1,
-        maximum=12,
-    )
-    if long_max < short_max:
-        long_max = short_max
+        percent = money(getattr(lender, 'renewal_min_repayment_percent', None) or Decimal('1.00'))
+    except Exception:
+        percent = money(Decimal('1.00'))
+    if percent < 1:
+        percent = money(Decimal('1.00'))
+    if percent > 100:
+        percent = money(Decimal('100.00'))
+    stop_policy = getattr(lender, 'renewal_stop_payment_policy', 'block') or 'block'
+    if stop_policy not in ('allow', 'block'):
+        stop_policy = 'block'
+    history_scope = getattr(lender, 'renewal_history_scope', 'current_loan') or 'current_loan'
+    if history_scope not in ('current_loan', 'all_loans'):
+        history_scope = 'current_loan'
+    processing_policy = getattr(lender, 'renewal_processing_policy', 'block') or 'block'
+    if processing_policy not in ('allow', 'block'):
+        processing_policy = 'block'
+    enabled = getattr(lender, 'renewals_enabled', True)
     return {
-        'short_max_remaining': short_max,
-        'long_max_remaining': long_max,
-        'long_min_payments': _setting_int(
-            SETTING_LONG_MIN_PAYMENTS,
-            DEFAULT_LONG_MIN_PAYMENTS,
-            minimum=1,
-            maximum=52,
-        ),
-        'long_min_duration_days': _setting_int(
-            SETTING_LONG_MIN_DURATION_DAYS,
-            DEFAULT_LONG_MIN_DURATION_DAYS,
-            minimum=0,
-            maximum=3650,
-        ),
-        'long_min_principal': _setting_decimal(
-            SETTING_LONG_MIN_PRINCIPAL,
-            DEFAULT_LONG_MIN_PRINCIPAL,
-        ),
+        'enabled': True if enabled is None else bool(enabled),
+        'max_remaining': max_remaining,
+        'min_repayment_percent': percent,
+        'percentage_basis': 'cash_principal',
+        'stop_payment_policy': stop_policy,
+        'history_scope': history_scope,
+        'processing_policy': processing_policy,
+        'min_completed_payments': MIN_COMPLETED_PAYMENTS,
+        'lender': lender,
     }
+
+
+def rules_for_loan(loan: Loan) -> dict:
+    from loans.services import LoanService
+
+    return renewal_rules(LoanService._lender_for_customer(getattr(loan, 'customer', None)))
 
 
 def is_arrive_customer(customer) -> bool:
@@ -146,90 +88,183 @@ def is_arrive_customer(customer) -> bool:
     )
 
 
-def remaining_payment_count(loan: Loan) -> int:
-    return loan.payments.filter(status__in=REMAINING_PAYMENT_STATUSES).count()
+def _standalone_schedule_extra(payment) -> bool:
+    """A fee or interest stub, not an installment that only kept the NSF note.
 
-
-def original_planned_payments(loan: Loan) -> int:
+    After an NSF, the open schedule is repacked and the fee note is copied onto
+    the remaining installments. Those rows are still payments left. A row counts
+    as an extra only when its amount is the NSF fee, the extension interest, or
+    both, or it is a deferral fee.
+    """
     from loans.services import LoanService
 
-    formula = getattr(loan, 'formula', None)
-    formula_n = int(getattr(formula, 'default_number_of_payments', 0) or 0)
-    live = 0
-    for payment in loan.payments.exclude(status='cancelled'):
-        if LoanService.is_non_installment_fee_payment(payment):
+    if LoanService.is_deferral_fee_payment(payment):
+        return True
+    if LoanService.is_collection_failure_recovery_payment(payment):
+        return False
+    fee_row = LoanService.is_collection_failure_fee_payment(payment)
+    interest_row = LoanService.is_collection_failure_interest_payment(payment)
+    if not fee_row and not interest_row:
+        return False
+    amount = LoanService.money(payment.amount or Decimal('0.00'))
+    fee = (
+        LoanService.collection_failure_nsf_fee_amount(payment)
+        if fee_row else Decimal('0.00')
+    )
+    if fee_row and fee <= 0:
+        fee = LoanService.money(LoanService.COLLECTION_FAILURE_FEE_AMOUNT)
+    interest = LoanService.collection_failure_interest_amount(payment)
+    extra = LoanService.money(fee + interest)
+    if extra <= 0:
+        return True
+    return amount == extra
+
+
+def _installment_payments(loan: Loan):
+    for payment in loan.payments.all():
+        if _standalone_schedule_extra(payment):
             continue
-        live += 1
-    return max(live, formula_n)
+        yield payment
 
 
-def loan_duration_days(loan: Loan) -> int:
-    from loans.services import LoanService
-
-    cadence = int(LoanService._schedule_frequency_days(loan) or 14)
-    if cadence <= 0:
-        cadence = 14
-    return original_planned_payments(loan) * cadence
-
-
-def remaining_window_for_loan(loan: Loan) -> dict:
-    settings = remaining_window_settings()
-    planned = original_planned_payments(loan)
-    duration_days = loan_duration_days(loan)
-    principal = money(loan.principal or Decimal('0.00'))
-    is_long = (
-        planned >= settings['long_min_payments']
-        or duration_days >= settings['long_min_duration_days']
-        or principal >= settings['long_min_principal']
-    )
-    max_remaining = (
-        settings['long_max_remaining'] if is_long else settings['short_max_remaining']
-    )
-    remaining = remaining_payment_count(loan)
-    return {
-        **settings,
-        'remaining_payments': remaining,
-        'original_planned_payments': planned,
-        'duration_days': duration_days,
-        'window': 'long' if is_long else 'short',
-        'max_remaining': max_remaining,
-        'in_window': 1 <= remaining <= max_remaining,
-    }
+def remaining_payment_count(loan: Loan) -> int:
+    """Open installments, including a payment that is still processing."""
+    counted = set()
+    total = 0
+    for payment in _installment_payments(loan):
+        if payment.status not in REMAINING_PAYMENT_STATUSES:
+            continue
+        counted.add(payment.id)
+        total += 1
+    for collection in loan.collection_payments.filter(status='processing'):
+        if collection.payment_id and collection.payment_id in counted:
+            continue
+        counted.add(collection.payment_id or collection.id)
+        total += 1
+    return total
 
 
-def has_dirty_payment_history(loan: Loan) -> bool:
-    """True when this loan has a missed, NSF, returned, failed, or stop payment."""
+def successfully_collected_amount(loan: Loan) -> Decimal:
+    """Completed collections only. Processing, failed, NSF, and returned do not count."""
+    total = Decimal('0.00')
+    from .services import LoanService
+    for payment in loan.payments.filter(status='completed').exclude(LoanService.deferral_fee_filter()):
+        total += money(payment.amount or Decimal('0.00'))
+    return money(total)
+
+
+def completed_payment_count(loan: Loan) -> int:
+    from .services import LoanService
+    return loan.payments.filter(status='completed').exclude(LoanService.deferral_fee_filter()).count()
+
+
+def loan_has_stop_payment(loan: Loan) -> bool:
     from loans.collection_policy import classify_failure_reason
 
-    if loan.payments.filter(status__in=DIRTY_PAYMENT_STATUSES).exists():
-        return True
-    if loan.collection_payments.filter(status__in=DIRTY_COLLECTION_STATUSES).exists():
+    if loan.status == 'stopped':
         return True
     for payment in loan.payments.exclude(failure_reason='').exclude(failure_reason=None):
         if classify_failure_reason(payment.failure_reason) == 'stop_payment':
             return True
-    for collection in loan.collection_payments.exclude(
-        failure_reason=''
-    ).exclude(failure_reason=None):
+    for collection in loan.collection_payments.exclude(failure_reason='').exclude(failure_reason=None):
         if classify_failure_reason(collection.failure_reason) == 'stop_payment':
             return True
     return False
 
 
+def stop_payment_blocks(loan: Loan, rules: dict) -> bool:
+    if rules['stop_payment_policy'] != 'block':
+        return False
+    if rules['history_scope'] == 'all_loans':
+        customer = loan.customer
+        return any(loan_has_stop_payment(item) for item in customer.loans.all())
+    return loan_has_stop_payment(loan)
+
+
+def open_installments(loan: Loan) -> list:
+    """Installments still owed, oldest first. Scheduled and processing both count."""
+    rows = [
+        payment for payment in _installment_payments(loan)
+        if payment.status in REMAINING_PAYMENT_STATUSES
+    ]
+    rows.sort(key=lambda payment: (payment.scheduled_date or payment.created_at, str(payment.id)))
+    return rows
+
+
+def installment_is_processing(loan: Loan, payment) -> bool:
+    if payment.status == 'pending':
+        return True
+    return loan.collection_payments.filter(payment_id=payment.id, status='processing').exists()
+
+
+def penultimate_is_processing(loan: Loan) -> bool:
+    """The payment before the last open installment is still processing."""
+    rows = open_installments(loan)
+    if len(rows) < 2:
+        return False
+    return installment_is_processing(loan, rows[-2])
+
+
+def has_processing_payment(loan: Loan) -> bool:
+    return (
+        loan.payments.filter(status='pending').exists()
+        or loan.collection_payments.filter(status='processing').exists()
+    )
+
+
+def processing_collection_summary(loan: Loan) -> dict:
+    """In-flight amounts that must not reduce the refinance payoff."""
+    amount = Decimal('0.00')
+    counted = set()
+    count = 0
+    for collection in loan.collection_payments.filter(status='processing'):
+        amount += money(collection.amount or Decimal('0.00'))
+        if collection.payment_id:
+            counted.add(collection.payment_id)
+        count += 1
+    for payment in loan.payments.filter(status='pending'):
+        if payment.id in counted:
+            continue
+        amount += money(payment.amount or Decimal('0.00'))
+        count += 1
+    return {'count': count, 'amount': money(amount)}
+
+
+def required_collected_amount(loan: Loan, rules: dict | None = None) -> Decimal:
+    rules = rules or rules_for_loan(loan)
+    principal = money(loan.principal or Decimal('0.00'))
+    return money(principal * rules['min_repayment_percent'] / Decimal('100'))
+
+
+def remaining_window_for_loan(loan: Loan) -> dict:
+    rules = rules_for_loan(loan)
+    remaining = remaining_payment_count(loan)
+    max_remaining = rules['max_remaining']
+    return {
+        'remaining_payments': remaining,
+        'max_remaining': max_remaining,
+        'window': 'configured',
+        'in_window': 1 <= remaining <= max_remaining,
+    }
+
+
 def early_renewal_ineligible_reason(loan: Loan) -> str | None:
+    rules = rules_for_loan(loan)
+    if not rules['enabled']:
+        return 'Renewals are turned off for this lender.'
     if loan.status != 'active':
         return 'Early renewal is only available on an active collecting loan.'
     if is_arrive_customer(loan.customer):
         return 'Early renewal is not available for Arrive applications.'
-    if loan.payments.filter(status='pending').exists() or loan.collection_payments.filter(
-        status='processing'
-    ).exists():
-        return 'Early renewal is unavailable while a collection is processing.'
-    if has_dirty_payment_history(loan):
-        return (
-            'Early renewal requires a clean payment history on this loan '
-            '(no missed, NSF, returned, failed, or stop payments).'
-        )
+    if rules['processing_policy'] == 'block' and has_processing_payment(loan):
+        # The installment before the last one may be processing. That pattern
+        # is a refinance, so it stays inside the remaining-payment window.
+        if not penultimate_is_processing(loan):
+            return 'Early renewal is unavailable while a collection is processing.'
+    if stop_payment_blocks(loan, rules):
+        if rules['history_scope'] == 'all_loans':
+            return 'Early renewal is blocked by a stop payment on this customer\'s loans.'
+        return 'Early renewal is blocked by a stop payment on this loan.'
     window = remaining_window_for_loan(loan)
     remaining = window['remaining_payments']
     max_remaining = window['max_remaining']
@@ -241,6 +276,15 @@ def early_renewal_ineligible_reason(loan: Loan) -> str | None:
         return (
             f'Early renewal for this loan is available with 1 to {max_remaining} '
             'payments left.'
+        )
+    if completed_payment_count(loan) < rules['min_completed_payments']:
+        return 'At least one payment must be successfully completed before renewal.'
+    collected = successfully_collected_amount(loan)
+    required = required_collected_amount(loan, rules)
+    if collected < required:
+        return (
+            f'Completed collections of ${collected} are below the required '
+            f'${required} ({rules["min_repayment_percent"]}% of the original cash principal).'
         )
     if money(loan.balance or Decimal('0.00')) <= 0:
         return 'There is no remaining balance to renew against.'
@@ -275,8 +319,23 @@ def suggested_renewal_principal(loan: Loan) -> Decimal:
     return money(loan.principal or Decimal('0.00'))
 
 
+def settlement_amount(loan: Loan) -> Decimal:
+    """Cash required to close this loan today.
+
+    Payoff today is used when the daily engine can quote it, so a renewal
+    does not collect interest that has not been earned. The contractual
+    balance is used when that quote is unavailable.
+    """
+    from loans.services import LoanService
+
+    payoff, _unused = LoanService.payoff_today_amount(loan)
+    if payoff is None:
+        return money(loan.balance or Decimal('0.00'))
+    return money(payoff)
+
+
 def early_renewal_offer(loan: Loan, new_principal=None) -> dict:
-    old_balance = money(loan.balance or Decimal('0.00'))
+    old_balance = settlement_amount(loan)
     principal = (
         money(new_principal)
         if new_principal is not None
@@ -285,6 +344,7 @@ def early_renewal_offer(loan: Loan, new_principal=None) -> dict:
     net = money(principal - old_balance)
     net_to_client = net if net > 0 else Decimal('0.00')
     window = remaining_window_for_loan(loan)
+    processing = processing_collection_summary(loan)
     return {
         'eligible': is_early_renewal_eligible(loan),
         'remaining_payments': window['remaining_payments'],
@@ -297,6 +357,8 @@ def early_renewal_offer(loan: Loan, new_principal=None) -> dict:
         'new_loan_amount': str(principal),
         'net_to_client': str(net_to_client),
         'new_amount_covers_balance': net > 0,
+        'processing_payment_count': processing['count'],
+        'processing_payments_excluded': str(processing['amount']),
     }
 
 
@@ -307,7 +369,7 @@ def renewal_payoff_amount(loan: Loan) -> Decimal:
     stored = getattr(loan, 'renewal_payoff_amount', None)
     if stored is not None:
         return money(stored)
-    return money(previous.balance or Decimal('0.00'))
+    return settlement_amount(previous)
 
 
 def disbursement_amount(loan: Loan) -> Decimal:

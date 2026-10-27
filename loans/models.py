@@ -137,7 +137,7 @@ class Loan(models.Model):
         ('nojuice', 'MohawkLoans'),
         ('payday', 'Payday'),
     ]
-    
+
     # Loan Status - business workflow only
     STATUS_CHOICES = [
         ('ibv_pending', 'IBV Pending'),
@@ -158,7 +158,7 @@ class Loan(models.Model):
         ('declined', 'Declined'),
         ('review_required', 'Review Required'),
     ]
-    
+
     # Funding Methods
     FUNDING_METHOD_CHOICES = [
         ('etransfer', 'Interac e-Transfer'),
@@ -166,7 +166,7 @@ class Loan(models.Model):
         ('card_issuance', 'Card Issuance'),
         ('arrive_card', 'Arrive Card'),
     ]
-    
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     customer = models.ForeignKey(Customer, on_delete=models.CASCADE, related_name='loans')
     formula = models.ForeignKey(
@@ -177,7 +177,7 @@ class Loan(models.Model):
         related_name='loans',
         help_text='Pricing formula used to calculate this loan'
     )
-    
+
     # Loan Details
     type = models.CharField(max_length=20, choices=TYPE_CHOICES, default='nojuice')
     principal = models.DecimalField(max_digits=10, decimal_places=2, help_text="Amount borrowed")
@@ -209,9 +209,50 @@ class Loan(models.Model):
         blank=True,
         help_text="Payment frequency snapshotted when this loan was priced.",
     )
-    
+    INTEREST_INITIAL_BALANCE = 'initial_balance'
+    INTEREST_REMAINING_BALANCE = 'remaining_balance'
+    # New applications are priced with flat interest on the initial balance
+    # (LoanService.create_initial_application). Anything else, including loans
+    # priced before that rule, keeps the legacy method and its signed amounts.
+    interest_method = models.CharField(
+        max_length=20,
+        choices=[
+            (INTEREST_INITIAL_BALANCE, 'Flat daily interest on the initial balance'),
+            (INTEREST_REMAINING_BALANCE, 'Daily interest on the remaining balance (legacy)'),
+        ],
+        default=INTEREST_REMAINING_BALANCE,
+    )
+
     # Status
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    collection_mode = models.CharField(max_length=10, choices=[('eft', 'EFT'), ('interac', 'Interac')], default='eft')
+    collections_recovered_at = models.DateTimeField(null=True, blank=True)
+    collections_recovery_payment = models.ForeignKey(
+        'Payment', null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='+',
+    )
+
+    active_status_payment = models.ForeignKey(
+        'Payment', null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+        help_text='Latest qualifying repayment used for the active label; does not change EFT scheduling.',
+    )
+
+    @staticmethod
+    def active_status_filter(mode):
+        interac = models.Q(collection_mode='interac') | models.Q(
+            active_status_payment__type='etransfer', active_status_payment__status='completed',
+        )
+        return models.Q(status='active') & (interac if mode == 'interac' else ~interac)
+
+    def get_status_display(self):
+        if self.status == 'active':
+            receipt = self.active_status_payment
+            interac = self.collection_mode == 'interac' or (
+                receipt is not None and receipt.type == 'etransfer' and receipt.status == 'completed'
+            )
+            return 'InteracActive' if interac else 'EftActive'
+        return dict(self.STATUS_CHOICES).get(self.status, self.status)
+
     ai_decision = models.CharField(
         max_length=20,
         choices=AI_DECISION_CHOICES,
@@ -222,8 +263,8 @@ class Loan(models.Model):
     is_active = models.BooleanField(default=True)
     # Banking (for funding and collections)
     bank_account = models.ForeignKey(
-        BankAccount, 
-        on_delete=models.SET_NULL, 
+        BankAccount,
+        on_delete=models.SET_NULL,
         null=True, blank=True,
         related_name='loans',
         help_text="Account used for funding and PAD collections"
@@ -236,7 +277,7 @@ class Loan(models.Model):
         related_name='collection_loans',
         help_text="Current account used for EFT collections"
     )
-    
+
     # Funding Details
     funding_method = models.CharField(max_length=20, choices=FUNDING_METHOD_CHOICES, blank=True, null=True)
     funding_reference = models.CharField(max_length=100, blank=True, null=True)
@@ -244,21 +285,23 @@ class Loan(models.Model):
     funding_destination_locked_at = models.DateTimeField(null=True, blank=True)
     collections_account_locked_at = models.DateTimeField(null=True, blank=True)
     funded_at = models.DateTimeField(null=True, blank=True)
-    
+
     # Contract Details
     contract_id = models.CharField(max_length=100, blank=True, null=True, help_text="DocuSign envelope ID")
     contract_sent_at = models.DateTimeField(null=True, blank=True)
+    renewal_source_loan = models.ForeignKey('self', null=True, blank=True, on_delete=models.PROTECT, related_name='renewal_applications')
+    ibv_skipped_at = models.DateTimeField(null=True, blank=True)
     contract_signed_at = models.DateTimeField(null=True, blank=True)
-    
+
     # Approval/Decline
     approved_at = models.DateTimeField(null=True, blank=True)
     approved_by = models.ForeignKey(
-        'accounts.User', on_delete=models.SET_NULL, 
+        'accounts.User', on_delete=models.SET_NULL,
         null=True, blank=True, related_name='approved_loans'
     )
     declined_at = models.DateTimeField(null=True, blank=True)
     decline_reason = models.TextField(blank=True, null=True)
-    
+
     # Notes
     notes = models.TextField(blank=True, null=True, help_text="Internal notes")
     previous_loan = models.ForeignKey(
@@ -284,15 +327,15 @@ class Loan(models.Model):
     )
     twice_monthly_day_1 = models.PositiveSmallIntegerField(null=True, blank=True)
     twice_monthly_day_2 = models.PositiveSmallIntegerField(null=True, blank=True)
-    
+
     # Timestamps
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
-    
+
     class Meta:
         db_table = 'loans_loan'
         ordering = ['-created_at']
-    
+
     def __str__(self):
         return f"Loan #{str(self.id)[:8]} - {self.customer} - ${self.principal}"
 
@@ -334,7 +377,7 @@ class Loan(models.Model):
         if self._state.adding and not self.balance and self.status != 'paid_off':
             self.balance = self.total_amount
         super().save(*args, **kwargs)
-    
+
     # ----- Actions -----
 
     def log_state_event(self, event_type, previous_status=None, new_status=None, user=None, notes=''):
@@ -346,7 +389,7 @@ class Loan(models.Model):
             created_by=user,
             notes=notes or '',
         )
-    
+
     def approve(self, user=None, source='human'):
         """Approve the loan by staff."""
         previous_status = self.status
@@ -369,7 +412,7 @@ class Loan(models.Model):
             new_status=self.status,
             user=user,
         )
-    
+
     def decline(self, reason, user=None, source='human'):
         """Decline the loan by staff, or record an AI decline decision."""
         previous_status = self.status
@@ -406,7 +449,7 @@ class Loan(models.Model):
             user=user,
             notes=notes,
         )
-    
+
     def mark_contract_sent(self, contract_id=None):
         """Move loan to pending customer signature."""
         previous_status = self.status
@@ -424,7 +467,7 @@ class Loan(models.Model):
             new_status=self.status,
             notes='Contract/signature request prepared.',
         )
-    
+
     def mark_contract_signed(self):
         """Mark customer agreement as signed."""
         previous_status = self.status
@@ -445,7 +488,7 @@ class Loan(models.Model):
             new_status=self.status,
             notes='Customer signed agreement.',
         )
-    
+
     def fund(self, method, reference, user=None):
         """Mark loan as funded/active."""
         previous_status = self.status
@@ -468,6 +511,7 @@ class Loan(models.Model):
             user=user,
             notes=reference,
         )
+        self.schedule_held_installments()
 
     def mark_funding_completed(self, method='', reference='', user=None):
         """Mark processor-confirmed funding as complete."""
@@ -497,7 +541,12 @@ class Loan(models.Model):
             user=user,
             notes=reference,
         )
-    
+        self.schedule_held_installments()
+
+    def schedule_held_installments(self):
+        """Release approval-stage rows so collections start only after funding."""
+        self.payments.filter(status='unscheduled').update(status='scheduled')
+
     def apply_payment(self, amount, user=None):
         """Apply a payment to the loan balance."""
         previous_status = self.status
@@ -519,7 +568,7 @@ class Loan(models.Model):
                 new_status=self.status,
                 user=user,
             )
-    
+
     def mark_defaulted(self, user=None, notes=''):
         """Mark loan as in collections. Scheduled payments still go to Zum."""
         previous_status = self.status
@@ -546,6 +595,7 @@ class Loan(models.Model):
         self.status = 'stopped'
         self.is_active = False
         self._activity_actor = user
+        self._status_reason = notes or ''
         self.save()
         self.unschedule_remaining_payments()
 
@@ -562,7 +612,9 @@ class Loan(models.Model):
         """Reactivate a stopped loan so a new payment agreement can be scheduled."""
         previous_status = self.status
         if previous_status == 'stopped':
+            self.active_status_payment = None
             self.collections_recovered_at = timezone.now()
+            self.collections_recovery_payment = None
         self.status = 'active'
         self.is_active = True
         self._activity_actor = user
@@ -577,7 +629,42 @@ class Loan(models.Model):
         )
 
 
-class Payment(models.Model):
+class ReceiptAllocationSnapshot(models.Model):
+    """Keep the allocation policy used when a receipt is first completed."""
+
+    payment_application_order = models.CharField(
+        max_length=30, blank=True, default='', editable=False,
+        choices=[('fees_interest_first', 'Fees and interest first'),
+                 ('principal_first', 'Principal first')],
+    )
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        from django.db import router
+
+        alias = kwargs.get('using') or router.db_for_write(type(self), instance=self)
+        stored_order = ''
+        if not self._state.adding:
+            stored_order = type(self).objects.using(alias).filter(pk=self.pk).values_list(
+                'payment_application_order', flat=True,
+            ).first() or ''
+        if stored_order:
+            self.payment_application_order = stored_order
+        elif self.status == 'completed' or getattr(self, 'settled_at', None):
+            lender_id = self.loan.customer.lender_id
+            lender_filter = {'pk': lender_id} if lender_id else {'slug': 'mohawkloans'}
+            order = Lender.objects.using(alias).filter(**lender_filter).values_list(
+                'payment_application_order', flat=True,
+            ).first()
+            self.payment_application_order = order or 'fees_interest_first'
+            if kwargs.get('update_fields') is not None:
+                kwargs['update_fields'] = set(kwargs['update_fields']) | {'payment_application_order'}
+        super().save(*args, **kwargs)
+
+
+class Payment(ReceiptAllocationSnapshot):
     """
     Single payment record - both scheduled (PAD) and actual payments.
     """
@@ -588,7 +675,7 @@ class Payment(models.Model):
         ('etransfer', 'e-Transfer Received'),  # Customer sent e-transfer
         ('rebate', 'Rebate'),                  # Staff credit / NSF discount
     ]
-    
+
     # Payment Status
     STATUS_CHOICES = [
         ('scheduled', 'Scheduled'),    # Future payment
@@ -599,10 +686,10 @@ class Payment(models.Model):
         ('cancelled', 'Cancelled'),    # Cancelled by agent
         ('unscheduled', 'Unscheduled'),  # Stopped loan — do not send to Zum
     ]
-    
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     loan = models.ForeignKey(Loan, on_delete=models.CASCADE, related_name='payments')
-    
+
     # Payment Details
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     type = models.CharField(max_length=20, choices=TYPE_CHOICES, default='scheduled')
@@ -613,52 +700,54 @@ class Payment(models.Model):
         blank=True,
         help_text="Unadjusted scheduled date before weekend/holiday shift",
     )
-    
+
     # Processing
     processed_at = models.DateTimeField(null=True, blank=True)
     failure_reason = models.TextField(blank=True, null=True)
     reference = models.CharField(max_length=100, blank=True, null=True)
-    
+
     # Notes
     notes = models.TextField(blank=True, null=True)
-    
+
     # Audit
     created_at = models.DateTimeField(auto_now_add=True)
     created_by = models.ForeignKey(
         'accounts.User', on_delete=models.SET_NULL,
         null=True, blank=True, related_name='created_payments'
     )
-    
+
     class Meta:
         db_table = 'loans_payment'
         # Oldest-first on the same date so the table matches Balance After math.
         ordering = ['scheduled_date', 'created_at', 'id']
-    
+
     def __str__(self):
         return f"Payment ${self.amount} for Loan #{str(self.loan_id)[:8]} on {self.scheduled_date}"
-    
+
     def complete(self, user=None):
         """Mark payment as completed and apply to loan."""
         self.status = 'completed'
         self.processed_at = timezone.now()
         self.save()
         # Apply payment to loan balance
-        self.loan.apply_payment(self.amount, user=user)
-    
+        from .services import LoanService
+        if not LoanService.is_deferral_fee_payment(self):
+            self.loan.apply_payment(self.amount, user=user)
+
     def fail(self, reason=''):
         """Mark payment as failed."""
         self.status = 'failed'
         self.failure_reason = reason
         self.processed_at = timezone.now()
         self.save()
-    
+
     def mark_nsf(self):
         """Mark payment as NSF."""
         self.status = 'nsf'
         self.failure_reason = 'Non-sufficient funds'
         self.processed_at = timezone.now()
         self.save()
-    
+
     def cancel(self):
         """Cancel the payment."""
         self.status = 'cancelled'
@@ -700,6 +789,7 @@ class FundedPayment(models.Model):
     reference = models.CharField(max_length=100, blank=True, null=True)
     destination_snapshot = models.JSONField(default=dict, blank=True)
     collections_account_snapshot = models.JSONField(default=dict, blank=True)
+    processor = models.CharField(max_length=40, default='zumrails', db_index=True)
     processor_transaction_id = models.CharField(max_length=255, blank=True, null=True, db_index=True)
     zum_status = models.CharField(max_length=100, blank=True, null=True)
     event_history = models.JSONField(default=list, blank=True)
@@ -728,7 +818,7 @@ class FundedPayment(models.Model):
                 name='unique_active_funding_per_loan',
             ),
             models.UniqueConstraint(
-                fields=['processor_transaction_id'],
+                fields=['processor', 'processor_transaction_id'],
                 condition=models.Q(processor_transaction_id__isnull=False),
                 name='unique_funding_processor_tx',
             ),
@@ -754,7 +844,7 @@ class FundedPayment(models.Model):
         self.save(update_fields=['status', 'zum_status', 'failure_reason', 'updated_at'])
 
 
-class CollectionPayment(models.Model):
+class CollectionPayment(ReceiptAllocationSnapshot):
     """
     Processor repayment attempt. Kept separate from scheduled Payment rows so
     Zūm settlement and retry history remain immutable.
@@ -783,6 +873,7 @@ class CollectionPayment(models.Model):
         related_name='collection_attempts',
         help_text='Optional scheduled payment this collection attempt is for'
     )
+    processor = models.CharField(max_length=40, default='zumrails', db_index=True)
     processor_transaction_id = models.CharField(max_length=255, blank=True, null=True, db_index=True)
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='processing', db_index=True)
@@ -817,7 +908,7 @@ class CollectionPayment(models.Model):
                 name='unique_active_collection_per_payment',
             ),
             models.UniqueConstraint(
-                fields=['processor_transaction_id'],
+                fields=['processor', 'processor_transaction_id'],
                 condition=models.Q(processor_transaction_id__isnull=False),
                 name='unique_collection_processor_tx',
             ),
@@ -825,6 +916,47 @@ class CollectionPayment(models.Model):
 
     def __str__(self):
         return f"Collection ${self.amount} for Loan #{str(self.loan_id)[:8]}"
+
+
+class LoanCharge(models.Model):
+    """A dated, non-interest-bearing charge, independent of collection scheduling."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    loan = models.ForeignKey(Loan, on_delete=models.CASCADE, related_name='charges')
+    source_key = models.CharField(max_length=120)
+    kind = models.CharField(max_length=30, default='nsf')
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    effective_date = models.DateField()
+    description = models.TextField(blank=True)
+    collection = models.ForeignKey(CollectionPayment, null=True, blank=True, on_delete=models.PROTECT)
+    payment = models.ForeignKey(Payment, null=True, blank=True, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['loan', 'source_key'], name='unique_loan_charge_source'),
+            models.CheckConstraint(condition=models.Q(amount__gte=0), name='loan_charge_nonnegative'),
+        ]
+
+
+class LoanAccountEntry(models.Model):
+    """Persisted accounting allocations, with revisions retained after explicit corrections."""
+    loan = models.ForeignKey(Loan, on_delete=models.CASCADE, related_name='account_entries')
+    event_key = models.CharField(max_length=120)
+    effective_date = models.DateField()
+    kind = models.CharField(max_length=20)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    allocations = models.JSONField(default=dict)
+    balance_after = models.DecimalField(max_digits=12, decimal_places=2)
+    application_order = models.CharField(max_length=30, blank=True)
+    processor = models.CharField(max_length=40, blank=True)
+    reverses = models.CharField(max_length=120, blank=True)
+    voided = models.BooleanField(default=False)
+    revisions = models.JSONField(default=list)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['loan', 'event_key'], name='unique_loan_account_event')]
+        ordering = ['effective_date', 'id']
 
 
 class CollectionsAccountChangeAudit(models.Model):
@@ -860,6 +992,7 @@ class CollectionsAccountChangeAudit(models.Model):
 
 
 class WebhookEvent(models.Model):
+    processor = models.CharField(max_length=40, default='zumrails', db_index=True)
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     processor_transaction_id = models.CharField(max_length=255, blank=True, null=True, db_index=True)
     webhook_type = models.CharField(max_length=100, db_index=True)

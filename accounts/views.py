@@ -1,4 +1,6 @@
-from rest_framework import viewsets, status, permissions
+from decimal import Decimal
+from loans.ibv_policy import current_application, ibv_satisfied, can_skip_ibv, skip_ibv
+from rest_framework import viewsets, status, permissions, serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -8,8 +10,11 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth.models import update_last_login
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q
-from django.http import FileResponse, Http404
+import re
+
+from django.db.models import CharField, Count, Exists, OuterRef, Q, Value
+from django.db.models.functions import Concat
+from django.http import FileResponse, Http404, HttpResponse
 from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -22,7 +27,7 @@ from .serializers import (
     CustomerPortalLoanSerializer,
     CustomerPortalDashboardSerializer,
     CustomerJobReferencesSerializer,
-    CustomerSignupStartSerializer, CustomerSignupVerifyPhoneSerializer,
+    CustomerSignupStartSerializer, CustomerSignupVerifyPhoneSerializer, CustomerAccountLookupSerializer,
     CustomerPortalRequestOTPSerializer, CustomerPortalVerifyOTPSerializer,
     CustomerPasswordResetRequestSerializer,
     CustomerPasswordResetVerifySerializer,
@@ -66,7 +71,7 @@ class ApiIntegrationsView(APIView):
             'EMAIL_HOST_USER': 'email',
             'EMAIL_HOST_PASSWORD': 'password',
         }
-        
+
         data = {}
         for db_key, ui_key in keys.items():
             # Fallback to settings if not in DB
@@ -159,11 +164,11 @@ def set_auth_cookies(request, response, access_token: str, refresh_token: str):
 
 class LoginView(APIView):
     permission_classes = [permissions.AllowAny]
-    
+
     def post(self, request):
         serializer = LoginSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        
+
         user = serializer.validated_data['user']
         mark_user_login(user)
         refresh = RefreshToken.for_user(user)
@@ -198,7 +203,7 @@ class LogoutView(APIView):
 
 class CurrentUserView(APIView):
     permission_classes = [permissions.IsAuthenticated]
-    
+
     def get(self, request):
         serializer = UserSerializer(request.user)
         return Response(serializer.data)
@@ -217,7 +222,7 @@ class CsrfTokenView(APIView):
 class RefreshTokenView(APIView):
     authentication_classes = []
     permission_classes = [permissions.AllowAny]
-    
+
     def post(self, request):
         refresh_token = request.COOKIES.get(settings.AUTH_COOKIE_REFRESH)
         if not refresh_token and isinstance(request.data, dict):
@@ -258,43 +263,86 @@ class RefreshTokenView(APIView):
 class UserViewSet(viewsets.ModelViewSet):
     queryset = User.objects.all()
     permission_classes = [StaffOnlyPermission]
-    
+
     def get_serializer_class(self):
         if self.action == 'create':
             return UserCreateSerializer
         return UserSerializer
-    
+
     def get_queryset(self):
         queryset = User.objects.filter(lender=self.request.user.effective_lender)
-        
+
         permission_level = self.request.query_params.get('permission_level')
         if permission_level:
             queryset = queryset.filter(permission_level=permission_level)
-        
+
         is_active = self.request.query_params.get('is_active')
         if is_active is not None:
             queryset = queryset.filter(is_active=is_active.lower() == 'true')
-        
+
         return queryset
-    
+
     @action(detail=False, methods=['get'])
     def me(self, request):
         serializer = UserSerializer(request.user)
         return Response(serializer.data)
-    
+
     @action(detail=True, methods=['post'])
     def activate(self, request, pk=None):
         user = self.get_object()
         user.is_active = True
         user.save(update_fields=['is_active', 'updated_at'])
         return Response({'message': 'User activated'})
-    
+
     @action(detail=True, methods=['post'])
     def deactivate(self, request, pk=None):
         user = self.get_object()
         user.is_active = False
         user.save(update_fields=['is_active', 'updated_at'])
         return Response({'message': 'User deactivated'})
+
+
+def customer_list_status_filter(queryset, status_filter):
+    """Match the customers list to loan state and renewal settings.
+
+    Stored customer status stays unchanged. Collections includes a defaulted
+    or stopped loan. Renewals are paid off with no open loan. Refinances are
+    early-renewal eligible under the lender's settings, or a refinance that
+    has already been started.
+    """
+    from loans.models import Loan
+    from loans.renewal import IN_PROGRESS_APPLICATION_STATUSES, eligible_early_renewal_loan
+    from loans.services import LoanService
+
+    if status_filter == 'collections':
+        in_collections = Loan.objects.filter(
+            customer_id=OuterRef('pk'),
+            status__in=['defaulted', 'stopped'],
+        )
+        return queryset.filter(Q(status='collections') | Exists(in_collections))
+
+    if status_filter == 'renewals':
+        paid_off = Loan.objects.filter(customer_id=OuterRef('pk'), status='paid_off')
+        open_loan = Loan.objects.filter(
+            customer_id=OuterRef('pk'),
+            status__in=LoanService.BLOCKING_APPLICATION_STATUSES,
+        )
+        return queryset.filter(Q(status='renewals') | (Exists(paid_off) & ~Exists(open_loan)))
+
+    if status_filter == 'refinances':
+        started = Loan.objects.filter(
+            customer_id=OuterRef('pk'),
+            previous_loan__isnull=False,
+            status__in=IN_PROGRESS_APPLICATION_STATUSES,
+        )
+        eligible_ids = [
+            customer.id
+            for customer in queryset.model.objects.filter(pk__in=queryset.values('pk')).iterator()
+            if eligible_early_renewal_loan(customer) is not None
+        ]
+        return queryset.filter(Q(status='refinances') | Q(pk__in=eligible_ids) | Exists(started))
+
+    return queryset.filter(status=status_filter)
 
 
 class CustomerViewSet(viewsets.ModelViewSet):
@@ -309,22 +357,51 @@ class CustomerViewSet(viewsets.ModelViewSet):
         search = self.request.query_params.get('search')
         if search:
             raw = search.strip()
-            queryset = queryset.filter(
-                Q(first_name__icontains=raw) |
-                Q(last_name__icontains=raw) |
-                Q(email__icontains=raw) |
-                Q(portal_user__email__icontains=raw) |
-                Q(portal_user__flinks_email__icontains=raw) |
-                Q(phone__icontains=raw) |
-                Q(phone_normalized__icontains=raw) |
-                Q(arrive_application_id__icontains=raw) |
-                Q(arrive_event_id__icontains=raw) |
-                Q(arrive_zum_user_id__icontains=raw)
-            )
+            if raw:
+                queryset = queryset.annotate(
+                    _full_name=Concat(
+                        'first_name',
+                        Value(' '),
+                        'last_name',
+                        output_field=CharField(),
+                    )
+                )
+                filters = (
+                    Q(id__icontains=raw) |
+                    Q(first_name__icontains=raw) |
+                    Q(last_name__icontains=raw) |
+                    Q(_full_name__icontains=raw) |
+                    Q(email__icontains=raw) |
+                    Q(portal_user__email__icontains=raw) |
+                    Q(portal_user__flinks_email__icontains=raw) |
+                    Q(portal_user__flinks_name__icontains=raw) |
+                    Q(phone__icontains=raw) |
+                    Q(phone_normalized__icontains=raw) |
+                    Q(arrive_application_id__icontains=raw) |
+                    Q(arrive_event_id__icontains=raw) |
+                    Q(arrive_zum_user_id__icontains=raw)
+                )
+                tokens = [token for token in raw.split() if token]
+                if len(tokens) >= 2:
+                    name_q = Q()
+                    for token in tokens:
+                        name_q &= (
+                            Q(first_name__icontains=token) |
+                            Q(last_name__icontains=token) |
+                            Q(_full_name__icontains=token)
+                        )
+                    filters |= name_q
+                digits = re.sub(r'\D', '', raw)
+                if len(digits) >= 3:
+                    filters |= (
+                        Q(phone__icontains=digits) |
+                        Q(phone_normalized__icontains=digits)
+                    )
+                queryset = queryset.filter(filters)
 
         status_filter = self.request.query_params.get('status')
         if status_filter:
-            queryset = queryset.filter(status=status_filter)
+            queryset = customer_list_status_filter(queryset, status_filter)
 
         province = self.request.query_params.get('province')
         if province:
@@ -551,6 +628,17 @@ class CustomerPasswordSetupView(APIView):
         return Response({'message': 'Password set successfully'})
 
 
+class CustomerAccountLookupView(APIView):
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        serializer = CustomerAccountLookupSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        options = serializer.validated_data['login_options']
+        return Response({'existing_account': bool(options), 'login_options': options})
+
+
 class CustomerSignupStartView(APIView):
     authentication_classes = []
     permission_classes = [permissions.AllowAny]
@@ -569,6 +657,7 @@ class CustomerSignupStartView(APIView):
                 "existing_account": True,
                 "challenge_id": None,
                 "message": "Welcome back. Continue to your customer portal.",
+                "login_options": result["login_options"],
             }, status=status.HTTP_200_OK)
 
         return Response({
@@ -680,7 +769,7 @@ class CustomerPortalLoginView(APIView):
     def post(self, request):
         serializer = CustomerPortalLoginSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        
+
         user = serializer.validated_data['user']
         mark_user_login(user)
         refresh = RefreshToken.for_user(user)
@@ -870,7 +959,9 @@ class CustomerPortalDashboardView(CustomerPortalBaseView):
             portal_state = 'paid_off'
             next_step = 'renewal'
             next_url = '/customer/loans'
-            can_renew = True
+            can_renew = not customer.loans.filter(
+                status__in=LoanService.BLOCKING_APPLICATION_STATUSES
+            ).exists()
 
         elif loan.status in ['active', 'defaulted', 'stopped']:
             portal_state = 'active_loan'
@@ -882,7 +973,7 @@ class CustomerPortalDashboardView(CustomerPortalBaseView):
                     can_renew = True
                     early_renewal = offer
 
-        elif not customer.banking_verified:
+        elif not ibv_satisfied(loan) or can_skip_ibv(loan):
             if connection and connection.sync_status in ['pending', 'syncing']:
                 portal_state = 'banking_processing'
                 next_step = 'banking'
@@ -986,6 +1077,35 @@ class CustomerPortalStartNewApplicationView(CustomerPortalBaseView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+class CustomerPortalRenewalRequestSerializer(serializers.Serializer):
+    requested_amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal("0.01"))
+
+
+class CustomerPortalStartRenewalView(CustomerPortalBaseView):
+    """Start a customer-requested renewal after their previous loan is paid off."""
+
+    def post(self, request):
+        customer, error_response = self.get_customer(request)
+        if error_response:
+            return error_response
+        payload = CustomerPortalRenewalRequestSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        from loans.services import LoanService
+        try:
+            loan = LoanService.start_paid_off_renewal(
+                customer, user=request.user,
+                requested_amount=payload.validated_data['requested_amount'],
+            )
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({
+            'message': 'Renewal application started. Please complete banking verification.',
+            'loan_id': str(loan.id),
+            'next_url': '/customer/banking',
+            'can_renew': False,
+        }, status=status.HTTP_201_CREATED)
 
 
 class CustomerPortalStartEarlyRenewalView(CustomerPortalBaseView):
@@ -1101,12 +1221,6 @@ class CustomerPortalContractPreviewView(CustomerPortalBaseView):
         if error_response:
             return error_response
 
-        if not customer.banking_verified:
-            return Response(
-                {'error': 'Banking verification must be completed before accessing the contract.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
-
         loan = customer.loans.filter(
             status__in=[
                 'pending_signature',
@@ -1130,6 +1244,9 @@ class CustomerPortalContractPreviewView(CustomerPortalBaseView):
                 {'error': 'No application available.'},
                 status=status.HTTP_404_NOT_FOUND,
             )
+
+        if not ibv_satisfied(loan):
+            return Response({'error': 'IBV is mandatory. Complete banking verification before accessing the contract.'}, status=status.HTTP_403_FORBIDDEN)
 
         from contracts.services import AGREEMENT_VERSION, render_loan_agreement
         if loan.status == 'ibv_pending':
@@ -1170,27 +1287,42 @@ class CustomerPortalContractPreviewView(CustomerPortalBaseView):
         return Response(serializer.data)
 
 
+class CustomerPortalContractDownloadView(CustomerPortalBaseView):
+    def get(self, request, contract_id):
+        customer, error_response = self.get_customer(request)
+        if error_response:
+            return error_response
+        contract = get_object_or_404(
+            Contract, pk=contract_id, customer=customer, status='signed',
+        )
+        from contracts.pdf import build_signed_contract_pdf
+        response = HttpResponse(build_signed_contract_pdf(contract), content_type='application/pdf')
+        response['Content-Disposition'] = f'attachment; filename="signed-contract-{contract.id}.pdf"'
+        response['Cache-Control'] = 'private, no-store'
+        return response
+
+
 class CustomerPortalSignContractView(CustomerPortalBaseView):
     """
-    Customer signs demonstrative agreement.
+    Customer signs the agreement with the finalized payment schedule.
     """
 
     def post(self, request):
+        with transaction.atomic(using=request.tenant_database_alias):
+            return self._sign(request)
+
+    def _sign(self, request):
         customer, error_response = self.get_customer(request)
 
         if error_response:
             return error_response
 
-        if not customer.banking_verified:
-            return Response(
-                {'error': 'Banking verification must be completed before signing the contract.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        customer = Customer.objects.select_for_update().get(pk=customer.pk)
 
         serializer = CustomerSignContractSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        loan = customer.loans.filter(
+        loan = customer.loans.select_for_update().filter(
             status__in=[
                 'pending_signature',
                 'ibv_pending',
@@ -1199,6 +1331,12 @@ class CustomerPortalSignContractView(CustomerPortalBaseView):
                 'pending_funding',
             ]
         ).order_by('-created_at').first()
+
+        if not ibv_satisfied(loan):
+            return Response({'error': 'IBV is mandatory. Complete banking verification before signing the contract.'}, status=status.HTTP_403_FORBIDDEN)
+
+        if can_skip_ibv(loan):
+            loan = skip_ibv(loan, user=request.user)
 
         if not loan:
             return Response(
@@ -1210,15 +1348,26 @@ class CustomerPortalSignContractView(CustomerPortalBaseView):
         if loan.status == 'ibv_pending':
             loan = LoanService.mark_pending_signature(loan)
 
-        contract = (
-            Contract.objects.filter(customer=customer, loan=loan)
-            .exclude(status='signed')
-            .order_by('-created_at')
-            .first()
-            or Contract.objects.filter(customer=customer, loan=loan, status='signed')
-            .order_by('-signed_date', '-created_at')
-            .first()
-        )
+        contract = Contract.objects.filter(
+            customer=customer, loan=loan, status='signed'
+        ).order_by('-signed_date', '-created_at').first()
+        if contract:
+            return Response({
+                'message': 'Agreement already signed.',
+                'contract': ContractSerializer(contract).data,
+                'show_job_references_prompt': True,
+            })
+        from contracts.services import agreement_payments
+        payments = list(agreement_payments(loan).select_for_update())
+        if not payments or any(payment.amount <= 0 for payment in payments):
+            return Response(
+                {'error': 'Your repayment schedule must be finalized before signing. Please contact support.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        contract = Contract.objects.filter(
+            customer=customer, loan=loan, status='draft'
+        ).order_by('-created_at').first()
         if not contract:
             contract = Contract.objects.create(
                 customer=customer,
@@ -1249,6 +1398,7 @@ class CustomerPortalSignContractView(CustomerPortalBaseView):
         try:
             loan = LoanService.sign_customer_contract(customer)
         except ValueError as exc:
+            transaction.set_rollback(True, using=request.tenant_database_alias)
             return Response(
                 {'error': str(exc)},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -1277,7 +1427,9 @@ class CustomerPortalSignContractView(CustomerPortalBaseView):
                     template_id,
                     loan_id,
                     tenant_database_alias=request.tenant_database_alias,
-                )
+                ),
+                using=request.tenant_database_alias,
+                robust=True,
             )
 
         return Response({
@@ -1357,3 +1509,18 @@ class CustomerPortalRunAnalysisView(CustomerPortalBaseView):
             'status': loan.status,
             'loan': CurrentApplicationSerializer(loan).data,
         })
+
+
+class CustomerPortalSkipIbvView(CustomerPortalBaseView):
+    def post(self, request):
+        customer, error = self.get_customer(request)
+        if error:
+            return error
+        loan = current_application(customer)
+        if not loan:
+            return Response({'error': 'No application available.'}, status=400)
+        try:
+            skip_ibv(loan, user=request.user)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
+        return Response({'next_url': '/customer/contracts'})

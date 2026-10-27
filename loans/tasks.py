@@ -3,6 +3,7 @@
 Simplified Loan Tasks - Only Loan and Payment models.
 """
 from celery import shared_task
+from django.db import transaction
 from django.utils import timezone
 from django.db import transaction
 from datetime import timedelta
@@ -18,26 +19,26 @@ logger = logging.getLogger(__name__)
 def send_contract_task(loan_id: str):
     """Send contract via DocuSign."""
     from .models import Loan
-    
+
     try:
         loan = Loan.objects.get(id=loan_id)
     except Loan.DoesNotExist:
         logger.error(f"Loan {loan_id} not found")
         return False
-    
+
     if loan.status not in ['ibv_pending', 'pending']:
         logger.warning(f"Loan {loan_id} not pending signature request")
         return False
-    
+
     # TODO: Integrate with DocuSign API
     # 1. Generate contract PDF
     # 2. Send to DocuSign
     # 3. Get envelope_id
-    
+
     # For now, placeholder
     contract_id = f"docusign_{uuid.uuid4().hex[:12]}"
     loan.mark_contract_sent(contract_id)
-    
+
     logger.info(f"Contract sent for loan {loan_id}, contract_id={contract_id}")
     return True
 
@@ -52,6 +53,7 @@ def process_scheduled_payments(tenant_database_alias: str = None):
     """
     from .business_calendar import is_instruction_send_ready, local_today
     from .models import Payment
+    from .services import LoanService
     from .zumrails import CollectionService
 
     today = local_today()
@@ -61,6 +63,7 @@ def process_scheduled_payments(tenant_database_alias: str = None):
         scheduled_date__lte=latest_due,
         status='scheduled',
         loan__status__in=['active', 'defaulted'],
+        loan__collection_mode='eft',
     ).select_related(
         'loan',
         'loan__customer',
@@ -80,6 +83,9 @@ def process_scheduled_payments(tenant_database_alias: str = None):
             continue
         if payment.collection_attempts.filter(status__in=['processing', 'completed']).exists():
             skipped += 1
+            continue
+        if not LoanService.is_deferral_fee_payment(payment) and LoanService.close_if_fully_paid(payment.loan):
+            skipped += 1  # Daily payoff is $0: the loan was closed instead of debited.
             continue
 
         try:
@@ -108,26 +114,24 @@ def process_scheduled_payments(tenant_database_alias: str = None):
 @shared_task
 def check_defaulted_loans(tenant_database_alias: str = None, *, loan_ids=None):
     """
-    Check for loans that should be marked as defaulted.
-    A loan is defaulted after 3+ NSF payments.
-    Run daily via celery beat.
+    Apply collection policy to EFT loans, excluding failures before recovery.
     """
     from .models import Loan
-    from .collection_policy import should_enter_collections, should_stop_collections
+    from .collection_policy import should_enter_collections, should_stop_collections, stop_history_reason
 
     changed = 0
-    candidates = Loan.objects.filter(status__in=['active', 'defaulted'])
+    candidates = Loan.objects.filter(status__in=['active', 'defaulted'], collection_mode='eft')
     if loan_ids is not None:
         candidates = candidates.filter(pk__in=loan_ids)
     for loan_id in candidates.values_list('pk', flat=True):
         with transaction.atomic():
             loan = Loan.objects.select_for_update().filter(
-                pk=loan_id, status__in=['active', 'defaulted'],
+                pk=loan_id, status__in=['active', 'defaulted'], collection_mode='eft',
             ).first()
             if loan is None:
                 continue
             if should_stop_collections(loan, ''):
-                loan.mark_stopped(notes='Auto-stopped after missed collections')
+                loan.mark_stopped(notes=stop_history_reason(loan))
                 changed += 1
                 logger.warning("Loan %s stopped (missed collections)", loan.id)
             elif loan.status == 'active' and should_enter_collections(loan, ''):
@@ -146,25 +150,25 @@ def send_payment_reminders(tenant_database_alias: str = None):
     Run daily via celery beat.
     """
     from .models import Payment
-    
+
     tomorrow = timezone.localdate() + timedelta(days=1)
-    
+
     payments = Payment.objects.filter(
         scheduled_date=tomorrow,
         status='scheduled'
     ).select_related('loan', 'loan__customer')
-    
+
     sent = 0
     for payment in payments:
         customer = payment.loan.customer
-        
+
         # TODO: Send SMS/Email reminder
         # from communications.tasks import send_sms
         # send_sms.delay(str(customer.id), f"Payment reminder: ${payment.amount} due tomorrow")
-        
+
         logger.info(f"Reminder sent to {customer.email} for ${payment.amount}")
         sent += 1
-    
+
     logger.info(f"Sent {sent} payment reminders")
     return sent
 
@@ -173,7 +177,7 @@ def send_payment_reminders(tenant_database_alias: str = None):
 def create_payment_schedule(loan_id: str, schedule: list):
     """
     Create payment schedule for a loan.
-    
+
     schedule = [
         {'date': '2024-01-15', 'amount': 100.00},
         {'date': '2024-01-30', 'amount': 100.00},
@@ -181,13 +185,13 @@ def create_payment_schedule(loan_id: str, schedule: list):
     ]
     """
     from .models import Loan, Payment
-    
+
     try:
         loan = Loan.objects.get(id=loan_id)
     except Loan.DoesNotExist:
         logger.error(f"Loan {loan_id} not found")
         return False
-    
+
     for item in schedule:
         Payment.objects.create(
             loan=loan,
@@ -196,7 +200,7 @@ def create_payment_schedule(loan_id: str, schedule: list):
             type='scheduled',
             status='scheduled'
         )
-    
+
     logger.info(f"Created {len(schedule)} payments for loan {loan_id}")
     return True
 

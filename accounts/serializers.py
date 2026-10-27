@@ -11,7 +11,7 @@ class UserSerializer(serializers.ModelSerializer):
     permission_level_display = serializers.CharField(source='get_permission_level_display', read_only=True)
     lender_name = serializers.CharField(source='effective_lender.name', read_only=True)
     lender_slug = serializers.CharField(source='effective_lender.slug', read_only=True)
-    
+
     class Meta:
         model = User
         fields = [
@@ -26,12 +26,12 @@ class UserSerializer(serializers.ModelSerializer):
 
 class UserCreateSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, min_length=8)
-    
+
     class Meta:
         model = User
         fields = ['id', 'email', 'full_name', 'phone', 'password', 'permission_level', 'user_type', 'lender']
         read_only_fields = ['id']
-    
+
     def create(self, validated_data):
         request = self.context.get('request')
         user = getattr(request, 'user', None)
@@ -45,22 +45,22 @@ class UserCreateSerializer(serializers.ModelSerializer):
 class LoginSerializer(serializers.Serializer):
     email = serializers.EmailField()
     password = serializers.CharField(write_only=True)
-    
+
     def validate(self, attrs):
         email = attrs.get('email')
         password = attrs.get('password')
-        
+
         user = authenticate(email=email, password=password)
-        
+
         if not user:
             raise serializers.ValidationError('Invalid email or password')
 
         if user.user_type != 'staff':
             raise serializers.ValidationError('Use the customer portal login')
-        
+
         if not user.is_active:
             raise serializers.ValidationError('User account is disabled')
-        
+
         attrs['user'] = user
         return attrs
 
@@ -252,7 +252,7 @@ class CustomerListSerializer(serializers.ModelSerializer):
     province_display = serializers.CharField(source='get_province_display', read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     lender_name = serializers.CharField(source='lender.name', read_only=True, allow_null=True)
-    
+
     class Meta:
         model = Customer
         fields = [
@@ -282,7 +282,7 @@ class CustomerCreateSerializer(serializers.ModelSerializer):
             'lender', 'first_name', 'last_name', 'email', 'phone', 'date_of_birth',
             'address_line_1', 'address_line_2', 'city', 'province', 'postal_code'
         ]
-    
+
     def validate_email(self, value):
         if Customer.objects.filter(email=value).exists():
             raise serializers.ValidationError('A customer with this email already exists')
@@ -313,10 +313,17 @@ class CustomerApplySerializer(serializers.Serializer):
     confirm_password = serializers.CharField(write_only=True)
 
     def validate_email(self, value):
-        if Customer.objects.filter(email=value).exists():
+        value = User.objects.normalize_email(value).lower()
+        if Customer.objects.filter(email__iexact=value).exists():
             raise serializers.ValidationError('A customer with this email already exists')
-        if User.objects.filter(email=value).exists():
+        if User.objects.filter(email__iexact=value).exists():
             raise serializers.ValidationError('An account with this email already exists')
+        return value
+
+    def validate_phone(self, value):
+        normalized = normalize_ca_phone(value)
+        if Customer.objects.filter(phone_normalized=normalized).exists():
+            raise serializers.ValidationError('An account with this phone already exists. Sign in to continue.')
         return value
 
     def validate(self, attrs):
@@ -340,6 +347,7 @@ class CustomerApplySerializer(serializers.Serializer):
             password=password,
             full_name=full_name,
             phone=validated_data['phone'],
+            phone_normalized=normalize_ca_phone(validated_data['phone']),
             permission_level=1,
             user_type='customer',
             is_staff=False,
@@ -354,6 +362,7 @@ class CustomerApplySerializer(serializers.Serializer):
             last_name=validated_data['last_name'],
             email=validated_data['email'],
             phone=validated_data['phone'],
+            phone_normalized=normalize_ca_phone(validated_data['phone']),
             province=validated_data['province'],
             date_of_birth=validated_data['date_of_birth'],
             requested_loan_amount=validated_data['requested_loan_amount'],
@@ -366,6 +375,27 @@ class CustomerApplySerializer(serializers.Serializer):
         from loans.services import LoanService
         LoanService.create_initial_application(customer)
         return customer
+
+
+def matching_customer_identifiers(email, phone):
+    """Return only submitted contacts that match; never disclose another saved contact."""
+    normalized_email = User.objects.normalize_email(email).lower()
+    normalized_phone = normalize_ca_phone(phone)
+    matches = []
+    if Customer.objects.filter(email__iexact=normalized_email).exists():
+        matches.append({'identifier': normalized_email, 'delivery': 'email'})
+    if Customer.objects.filter(phone_normalized=normalized_phone).exists():
+        matches.append({'identifier': normalized_phone, 'delivery': 'sms'})
+    return matches
+
+
+class CustomerAccountLookupSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    phone = serializers.CharField(max_length=20)
+
+    def validate(self, attrs):
+        attrs['login_options'] = matching_customer_identifiers(attrs['email'], attrs['phone'])
+        return attrs
 
 
 class CustomerSignupStartSerializer(serializers.Serializer):
@@ -398,22 +428,11 @@ class CustomerSignupStartSerializer(serializers.Serializer):
         attrs['email'] = email
         attrs['phone_normalized'] = phone_normalized
 
-        existing_customer = Customer.objects.select_related('portal_user').filter(
-            Q(email__iexact=email) | Q(phone_normalized=phone_normalized)
-        ).first()
-
-        if existing_customer:
-            if (
-                existing_customer.portal_user
-                and existing_customer.portal_user.user_type == 'customer'
-                and existing_customer.portal_user.is_active
-            ):
-                attrs['existing_account'] = True
-                return attrs
-
-            raise serializers.ValidationError(
-                'A customer profile already exists for this email or phone. Please contact support.'
-            )
+        login_options = matching_customer_identifiers(email, attrs['phone'])
+        if login_options:
+            attrs['existing_account'] = True
+            attrs['login_options'] = login_options
+            return attrs
 
         if User.objects.filter(email__iexact=email).exists():
             raise serializers.ValidationError(
@@ -430,6 +449,7 @@ class CustomerSignupStartSerializer(serializers.Serializer):
             return {
                 'existing_account': True,
                 'challenge_id': None,
+                'login_options': self.validated_data['login_options'],
             }
 
         lender = self.context.get('lender') or Lender.default()
@@ -797,17 +817,29 @@ class CustomerPasswordSetupSerializer(serializers.Serializer):
 
 
 class CustomerPortalLoginSerializer(serializers.Serializer):
-    email = serializers.EmailField()
+    # Keep the existing request key for compatibility; accept either identifier.
+    email = serializers.CharField(max_length=255)
     password = serializers.CharField(write_only=True)
 
     def validate(self, attrs):
-        email = attrs.get('email')
+        identifier = attrs.get('email', '').strip()
+        if '@' in identifier:
+            email = User.objects.normalize_email(identifier).lower()
+        else:
+            try:
+                phone = normalize_ca_phone(identifier)
+            except serializers.ValidationError:
+                raise serializers.ValidationError('Invalid email, phone or password')
+            customer = Customer.objects.select_related('portal_user').filter(
+                phone_normalized=phone, portal_user__user_type='customer', portal_user__is_active=True,
+            ).first()
+            email = customer.portal_user.email if customer and customer.portal_user else ''
         password = attrs.get('password')
 
         user = authenticate(email=email, password=password)
 
         if not user:
-            raise serializers.ValidationError('Invalid email or password')
+            raise serializers.ValidationError('Invalid email, phone or password')
 
         if user.user_type != 'customer':
             raise serializers.ValidationError('Use the staff login')
@@ -829,6 +861,20 @@ class CustomerPortalMeSerializer(serializers.ModelSerializer):
     full_name = serializers.CharField(read_only=True)
     onboarding_stage_display = serializers.CharField(source='get_onboarding_stage_display', read_only=True)
 
+    can_access_contract = serializers.SerializerMethodField()
+
+    def get_can_access_contract(self, customer):
+        if isinstance(customer, dict):
+            return customer.get('can_access_contract', False)
+        from loans.ibv_policy import current_application, ibv_satisfied
+        loan = current_application(customer)
+        if ibv_satisfied(loan) or (loan is None and customer.banking_verified):
+            return True
+        if loan is None:
+            from contracts.models import Contract
+            return Contract.objects.filter(customer=customer, status='signed').exists()
+        return False
+
     class Meta:
         model = Customer
         fields = [
@@ -840,7 +886,7 @@ class CustomerPortalMeSerializer(serializers.ModelSerializer):
             'phone',
             'onboarding_stage',
             'onboarding_stage_display',
-            'banking_verified',
+            'banking_verified', 'can_access_contract',
             'references_completed',
             'contract_completed',
             'status',

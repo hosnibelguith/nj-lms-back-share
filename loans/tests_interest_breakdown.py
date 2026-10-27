@@ -60,6 +60,27 @@ class InterestBreakdownFailedPaymentTests(APITestCase):
     def _breakdown(self, **kwargs):
         return LoanService.get_interest_breakdown(self.loan, **kwargs)
 
+    def test_daily_payoff_can_be_received_and_reverted(self):
+        quote = LoanService.daily_payoff_breakdown(self.loan)
+        amount = Decimal(quote['payoff_today'])
+        payment = LoanService.record_payment(self.loan, amount, user=self.staff)
+        self.loan.refresh_from_db()
+        self.assertEqual(self.loan.balance, Decimal('0.00'))
+        self.assertEqual(self.loan.status, 'paid_off')
+        self.assertEqual(LoanService.daily_payoff_breakdown(self.loan)['payoff_today'], '0.00')
+        LoanService.revert_recorded_payment(payment, user=self.staff)
+        self.loan.refresh_from_db()
+        self.assertEqual(LoanService.daily_payoff_breakdown(self.loan)['payoff_today'], str(amount))
+
+    def test_correcting_receipt_does_not_count_old_receipt_twice(self):
+        payment = LoanService.record_payment(self.loan, Decimal('100'), user=self.staff)
+        self.loan.refresh_from_db()
+        remaining, _ = LoanService.payoff_today_amount(self.loan)
+        LoanService.update_recorded_payment(payment, amount=remaining + Decimal('100'), user=self.staff)
+        self.loan.refresh_from_db()
+        self.assertEqual(self.loan.balance, Decimal('0.00'))
+        self.assertEqual(LoanService.daily_payoff_breakdown(self.loan)['payoff_today'], '0.00')
+
     def test_clean_loan_omits_failed_payment_section(self):
         Payment.objects.create(
             loan=self.loan,
@@ -112,12 +133,14 @@ class InterestBreakdownFailedPaymentTests(APITestCase):
         self.assertTrue(data["has_failed_payments"])
         self.assertEqual(data["collection_failure_fees"], "50.00")
         self.assertEqual(data["updated_interest"], "42.22")
-        self.assertEqual(data["planned_interest"], "92.22")
+        self.assertEqual(data["planned_interest"], "42.22")
         self.assertEqual(data["brokerage_fee"], "350.00")
         self.assertEqual(data["capital"], "500.00")
         payoff, unused = LoanService.payoff_today_amount(self.loan)
-        self.assertEqual(data["payoff_today"], str(payoff))
-        self.assertEqual(data["unused_daily_interest"], str(unused))
+        self.assertIsNone(payoff)
+        self.assertIsNone(unused)
+        self.assertIsNone(data["payoff_today"])
+        self.assertFalse(data['daily_payoff_available'])
 
     def test_failed_payment_without_applied_fee_still_shows_section(self):
         Payment.objects.create(

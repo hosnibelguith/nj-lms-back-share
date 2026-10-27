@@ -85,7 +85,7 @@ def _payload_is_collection_failure(event_name, event_data, status_value=None):
 
 
 def _find_collection(processor_transaction_id, event_data):
-    qs = CollectionPayment.objects.select_for_update().select_related("loan")
+    qs = CollectionPayment.objects.select_for_update().select_related("loan").filter(processor="zumrails")
     collection = None
     if processor_transaction_id:
         collection = qs.filter(processor_transaction_id=processor_transaction_id).first()
@@ -110,12 +110,12 @@ def _unmatched_failure_should_reprocess(event_name, event_data, processor_transa
     collection = None
     if processor_transaction_id:
         collection = CollectionPayment.objects.filter(
-            processor_transaction_id=processor_transaction_id
+            processor="zumrails", processor_transaction_id=processor_transaction_id
         ).first()
     if collection is None:
         client_transaction_id = _client_transaction_uuid(event_data)
         if client_transaction_id:
-            collection = CollectionPayment.objects.filter(pk=client_transaction_id).first()
+            collection = CollectionPayment.objects.filter(processor="zumrails", pk=client_transaction_id).first()
     if collection is None:
         return False
     return collection.status not in ("failed", "returned", "rejected", "cancelled")
@@ -270,14 +270,14 @@ class ZumRailsWebhookView(APIView):
         funding = None
         if processor_transaction_id:
             funding = FundedPayment.objects.select_for_update().select_related("loan").filter(
-                processor_transaction_id=processor_transaction_id
+                processor="zumrails", processor_transaction_id=processor_transaction_id
             ).first()
         if not funding:
             client_transaction_id = _client_transaction_uuid(event_data)
             if client_transaction_id:
                 funding = FundedPayment.objects.select_for_update().select_related(
                     "loan"
-                ).filter(pk=client_transaction_id).first()
+                ).filter(processor="zumrails", pk=client_transaction_id).first()
                 if funding and not funding.processor_transaction_id:
                     funding.processor_transaction_id = processor_transaction_id
                     funding.reference = processor_transaction_id
@@ -376,14 +376,14 @@ class ZumRailsWebhookView(APIView):
         funding = None
         if processor_transaction_id:
             funding = FundedPayment.objects.select_for_update().select_related("loan").filter(
-                processor_transaction_id=processor_transaction_id
+                processor="zumrails", processor_transaction_id=processor_transaction_id
             ).first()
         if not funding:
             client_transaction_id = _client_transaction_uuid(event_data)
             if client_transaction_id:
                 funding = FundedPayment.objects.select_for_update().select_related(
                     "loan"
-                ).filter(pk=client_transaction_id).first()
+                ).filter(processor="zumrails", pk=client_transaction_id).first()
                 if funding and not funding.processor_transaction_id:
                     funding.processor_transaction_id = processor_transaction_id
                     funding.reference = processor_transaction_id

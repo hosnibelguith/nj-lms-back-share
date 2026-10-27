@@ -276,6 +276,20 @@ class BackendApiWorkflowTests(APITestCase):
         self.assertEqual(filtered_response.data["count"], 1)
         self.assertEqual(filtered_response.data["results"][0]["email"], "morgan@example.com")
 
+        full_name = self.client.get("/api/customers/", {"search": "Customer User"})
+        self.assertEqual(full_name.status_code, 200, full_name.data)
+        self.assertEqual(full_name.data["count"], 1)
+        self.assertEqual(full_name.data["results"][0]["email"], "customer@example.com")
+
+        phone = self.client.get("/api/customers/", {"search": "(416) 555-0100"})
+        self.assertEqual(phone.status_code, 200, phone.data)
+        self.assertEqual(phone.data["count"], 1)
+        self.assertEqual(phone.data["results"][0]["email"], "customer@example.com")
+
+        renewals = self.client.get("/api/customers/", {"status": "renewals"})
+        self.assertEqual(renewals.status_code, 200, renewals.data)
+        self.assertEqual(renewals.data["count"], 0)
+
     def test_staff_loan_filters_and_dashboard_analytics_shape(self):
         LoanStateEvent.objects.create(
             loan=self.loan,
@@ -310,6 +324,16 @@ class BackendApiWorkflowTests(APITestCase):
         results = list_response.data["results"] if isinstance(list_response.data, dict) else list_response.data
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["customer_name"], "Customer User")
+
+        full_name = self.client.get("/api/loans/", {"search": "Customer User"})
+        self.assertEqual(full_name.status_code, 200, full_name.data)
+        full_name_results = full_name.data["results"] if isinstance(full_name.data, dict) else full_name.data
+        self.assertEqual(len(full_name_results), 1)
+
+        phone = self.client.get("/api/loans/", {"search": "(416) 555-0100"})
+        self.assertEqual(phone.status_code, 200, phone.data)
+        phone_results = phone.data["results"] if isinstance(phone.data, dict) else phone.data
+        self.assertEqual(len(phone_results), 1)
         self.assertEqual(results[0]["ibv_status"], "pending")
         self.assertFalse(results[0]["contract_signed"])
 
@@ -508,7 +532,43 @@ class BackendApiWorkflowTests(APITestCase):
             ).exists()
         )
 
+    @patch('contracts.tasks.send_contract_email.delay')
+    @patch('communications.tasks.send_template_message.delay')
+    def test_signing_freezes_actual_schedule_without_contract_email(self, acknowledgement, delivery):
+        Payment.objects.create(loan=self.loan, scheduled_date='2030-03-04', amount=Decimal('600.00'), status='unscheduled')
+        self.customer.banking_verified = True
+        self.customer.save()
+        self.loan.status = 'pending_signature'
+        self.loan.save()
+        self.client.force_authenticate(user=self.customer_user)
+        payload = {
+            'typed_name': self.customer.full_name,
+            'accepted_terms': True, 'accepted_credit_check': True,
+            'accepted_banking_review': True, 'accepted_electronic_signature': True,
+        }
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post('/api/portal/me/sign-contract/', payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        contract = Contract.objects.get(loan=self.loan, status='signed')
+        signed_date = contract.signed_date
+        delivery.assert_not_called()
+        self.assertFalse(Communication.objects.filter(template_name__startswith='Signed contract ').exists())
+        self.assertIn('2030-03-04', contract.agreement_text)
+        self.assertNotIn('ILLUSTRATIVE REPAYMENT EXAMPLE', contract.agreement_text)
+        frozen_text = contract.agreement_text
+        self.loan.payments.update(scheduled_date='2031-01-01', amount=999)
+        payload['typed_name'] = 'Changed name'
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post('/api/portal/me/sign-contract/', payload, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        contract.refresh_from_db()
+        self.assertEqual(contract.signed_date, signed_date)
+        self.assertEqual(contract.typed_name, self.customer.full_name)
+        delivery.assert_not_called()
+        self.assertEqual(contract.agreement_text, frozen_text)
+
     def test_customer_can_sign_contract_after_manual_approval(self):
+        Payment.objects.create(loan=self.loan, scheduled_date='2030-03-04', amount=Decimal('600.00'), status='unscheduled')
         self.customer.banking_verified = True
         self.customer.contract_completed = False
         self.customer.onboarding_stage = "contract"
@@ -857,6 +917,7 @@ class StartNewApplicationTests(APITestCase):
 
         self.assertEqual(self.declined_loan.status, "human_declined")
         self.assertFalse(self.customer.banking_verified)
+        self.assertTrue(self.customer.ibv_refill_requested)
         self.assertFalse(self.customer.contract_completed)
         self.assertEqual(self.customer.onboarding_stage, "banking_verification")
         self.assertFalse(connection.is_active)

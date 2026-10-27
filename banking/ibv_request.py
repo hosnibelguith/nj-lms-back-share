@@ -18,6 +18,9 @@ from accounts.models import Customer
 
 
 IBV_REQUEST_TEMPLATE_NAME = 'Complete IBV Request'
+FRESH_FLINKS_LOGIN_ERROR = (
+    'A new Flinks login is required before this application.'
+)
 # Unverify only while the file is still waiting on IBV or signature. Funded /
 # collecting loans stay verified so the portal loan view is unchanged.
 PRE_SIGNATURE_LOAN_STATUSES = ('ibv_pending', 'pending_signature')

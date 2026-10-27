@@ -3,6 +3,8 @@ Simplified Loan Serializers.
 """
 from decimal import Decimal
 
+from django.db import transaction
+from django.utils import timezone
 from rest_framework import serializers
 from .models import (
     CollectionPayment,
@@ -44,22 +46,35 @@ def _payment_balance_after(obj, context):
             (
                 money(payment.amount or Decimal('0.00'))
                 for payment in payments
-                if payment.status == 'completed'
+                if payment.status == 'completed' and not LoanService.is_deferral_fee_payment(payment)
             ),
             Decimal('0.00'),
         )
         running_balance = money(
-            (loan.balance or loan.total_amount or Decimal('0.00')) + completed_sum
+            (loan.balance if loan.balance is not None else loan.total_amount or Decimal('0.00')) + completed_sum
         )
+        charges_by_payment = {}
+        payment_ids = {str(payment.id) for payment in payments}
+        for charge in LoanService.recorded_collection_failure_charges(loan):
+            payment_id = charge['payment_id']
+            if payment_id not in payment_ids:
+                continue
+            amount = charge['nsf_fee'] + charge['extension_interest']
+            charges_by_payment[payment_id] = charges_by_payment.get(payment_id, Decimal('0.00')) + amount
+            running_balance -= amount
         mapping = {}
+        before_mapping = {}
         for payment in payments:
+            running_balance += charges_by_payment.get(str(payment.id), Decimal('0.00'))
+            before_mapping[payment.id] = max(money(running_balance), Decimal('0.00'))
             amount = money(payment.amount or Decimal('0.00'))
             # Failed/NSF rows are history only. Completed (including Interac)
             # and remaining open rows reduce the displayed running balance.
-            if payment.status not in ('failed', 'nsf'):
+            if payment.status not in ('failed', 'nsf') and not LoanService.is_deferral_fee_payment(payment):
                 running_balance = money(running_balance - amount)
             mapping[payment.id] = max(running_balance, Decimal('0.00'))
         cache[loan_key] = mapping
+        context.setdefault('_balance_before_by_loan', {})[loan_key] = before_mapping
 
     mapped = cache[loan_key].get(obj.id)
     if mapped is not None:
@@ -175,6 +190,7 @@ class PaymentSerializer(serializers.ModelSerializer):
     """Payment serializer."""
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     type_display = serializers.CharField(source='get_type_display', read_only=True)
+    balance_before = serializers.SerializerMethodField()
     balance_after = serializers.SerializerMethodField()
     instruction_send_at = serializers.SerializerMethodField()
 
@@ -185,7 +201,7 @@ class PaymentSerializer(serializers.ModelSerializer):
             'status', 'status_display', 'scheduled_date', 'original_date',
             'instruction_send_at',
             'processed_at', 'failure_reason', 'reference', 'notes',
-            'balance_after', 'created_at', 'created_by'
+            'balance_before', 'balance_after', 'created_at', 'created_by'
         ]
         read_only_fields = ['id', 'created_at', 'processed_at', 'instruction_send_at']
 
@@ -195,6 +211,10 @@ class PaymentSerializer(serializers.ModelSerializer):
         if not obj.scheduled_date:
             return None
         return send_at(obj.scheduled_date).isoformat()
+
+    def get_balance_before(self, obj):
+        _payment_balance_after(obj, self.context)
+        return self.context['_balance_before_by_loan'][str(obj.loan_id)].get(obj.id)
 
     def get_balance_after(self, obj):
         return _payment_balance_after(obj, self.context)
@@ -219,12 +239,19 @@ class TrusteeStatementSerializer(serializers.Serializer):
 
 class CustomerLoanPaymentSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
-    method = serializers.CharField(source='get_type_display', read_only=True)
+    method = serializers.SerializerMethodField()
+    balance_before = serializers.SerializerMethodField()
     balance_after = serializers.SerializerMethodField()
     original_amount = serializers.SerializerMethodField()
     is_deferral_fee = serializers.SerializerMethodField()
+    can_defer = serializers.SerializerMethodField()
     is_collection_failure_extra = serializers.SerializerMethodField()
     instruction_send_at = serializers.SerializerMethodField()
+    projected_interest = serializers.SerializerMethodField()
+    projected_principal = serializers.SerializerMethodField()
+    projected_cash_principal = serializers.SerializerMethodField()
+    projected_financed_brokerage = serializers.SerializerMethodField()
+    projected_fees = serializers.SerializerMethodField()
 
     class Meta:
         model = Payment
@@ -242,15 +269,37 @@ class CustomerLoanPaymentSerializer(serializers.ModelSerializer):
             'failure_reason',
             'reference',
             'method',
+            'balance_before',
             'balance_after',
             'is_deferral_fee',
+            'can_defer',
             'is_collection_failure_extra',
+            'projected_interest',
+            'projected_principal',
+            'projected_cash_principal',
+            'projected_financed_brokerage',
+            'projected_fees',
             'notes',
         ]
 
     def get_original_amount(self, obj):
         """Installment amount before the current edit session (defaults to amount)."""
         return obj.amount
+
+    def get_method(self, obj):
+        if obj.loan.collection_mode == 'interac' and obj.status in ('scheduled', 'unscheduled'):
+            return 'Interac e-Transfer'
+        return obj.get_type_display()
+
+    def get_can_defer(self, obj):
+        from .services import LoanService
+        return (
+            obj.loan.status in ('pending_signature', 'pending_id', 'pending', 'pending_funding', 'active', 'defaulted')
+            and obj.status == 'scheduled'
+            and obj.scheduled_date >= timezone.localdate()
+            and not LoanService.is_non_installment_fee_payment(obj)
+            and not obj.collection_attempts.filter(status__in=('processing', 'completed')).exists()
+        )
 
     def get_is_deferral_fee(self, obj):
         from .services import LoanService
@@ -263,12 +312,48 @@ class CustomerLoanPaymentSerializer(serializers.ModelSerializer):
     def get_instruction_send_at(self, obj):
         from .business_calendar import instruction_send_at as send_at
 
-        if not obj.scheduled_date:
+        if not obj.scheduled_date or obj.loan.collection_mode == 'interac':
             return None
         return send_at(obj.scheduled_date).isoformat()
 
+    def get_balance_before(self, obj):
+        _payment_balance_after(obj, self.context)
+        return self.context['_balance_before_by_loan'][str(obj.loan_id)].get(obj.id)
+
     def get_balance_after(self, obj):
+        # Flat-interest loans: open rows continue the daily-payoff running
+        # total (what this debit would leave owing). Legacy loans and closed
+        # rows keep the recorded schedule balance.
+        from .services import LoanService
+        if obj.status in ('scheduled', 'pending', 'unscheduled') and LoanService.uses_initial_balance_interest(obj.loan):
+            projected = self._projection(obj).get('balance_after')
+            if projected is not None:
+                return Decimal(projected)
         return _payment_balance_after(obj, self.context)
+
+    def _projection(self, obj):
+        from .services import LoanService
+
+        cache = self.context.setdefault('_projected_allocations_by_loan', {})
+        loan_key = str(obj.loan_id)
+        if loan_key not in cache:
+            cache[loan_key] = LoanService.projected_open_payment_allocations(obj.loan)
+        return cache[loan_key].get(str(obj.pk), {})
+
+    def get_projected_interest(self, obj):
+        return self._projection(obj).get('interest')
+
+    def get_projected_principal(self, obj):
+        return self._projection(obj).get('principal')
+
+    def get_projected_cash_principal(self, obj):
+        return self._projection(obj).get('cash_principal')
+
+    def get_projected_financed_brokerage(self, obj):
+        return self._projection(obj).get('financed_brokerage')
+
+    def get_projected_fees(self, obj):
+        return self._projection(obj).get('fees')
 
 
 class FundedPaymentSerializer(serializers.ModelSerializer):
@@ -286,7 +371,7 @@ class FundedPaymentSerializer(serializers.ModelSerializer):
             'status',
             'status_display',
             'reference',
-            'processor_transaction_id',
+            'processor_transaction_id', 'processor',
             'zum_status',
             'destination_snapshot',
             'collections_account_snapshot',
@@ -300,7 +385,7 @@ class FundedPaymentSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             'id',
-            'processor_transaction_id',
+            'processor_transaction_id', 'processor',
             'zum_status',
             'destination_snapshot',
             'collections_account_snapshot',
@@ -321,7 +406,7 @@ class CollectionPaymentSerializer(serializers.ModelSerializer):
             'id',
             'loan',
             'payment',
-            'processor_transaction_id',
+            'processor_transaction_id', 'processor',
             'amount',
             'status',
             'status_display',
@@ -382,7 +467,7 @@ class WebhookEventSerializer(serializers.ModelSerializer):
         model = WebhookEvent
         fields = [
             'id',
-            'processor_transaction_id',
+            'processor_transaction_id', 'processor',
             'webhook_type',
             'event_name',
             'payload',
@@ -450,7 +535,24 @@ class CurrentApplicationSerializer(serializers.ModelSerializer):
         return _loan_early_renewal(obj)
 
 
-class CustomerLoanDetailSerializer(serializers.ModelSerializer):
+class AccountingBalanceMixin:
+    def get_balance(self, obj):
+        # Keep the contractual schedule balance distinct from the early-payoff
+        # quote. Consumers already receive payoff_today as its own field.
+        return obj.balance
+
+
+class CustomerLoanDetailSerializer(AccountingBalanceMixin, serializers.ModelSerializer):
+    can_approve_without_ibv = serializers.SerializerMethodField()
+    ibv_skipped_at = serializers.DateTimeField(read_only=True)
+
+    def get_can_approve_without_ibv(self, loan):
+        from loans.ibv_policy import policy_for
+        return policy_for(loan) != 'mandatory'
+
+    balance = serializers.SerializerMethodField()
+    scheduled_balance = serializers.DecimalField(source='balance', max_digits=12, decimal_places=2, read_only=True)
+    collection_mode = serializers.CharField(read_only=True)
     amount = serializers.DecimalField(source='total_amount', max_digits=10, decimal_places=2, read_only=True)
     collected_amount = serializers.SerializerMethodField()
     collectedAmount = serializers.SerializerMethodField(method_name='get_collected_amount')
@@ -475,7 +577,7 @@ class CustomerLoanDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = Loan
         fields = [
-            'id',
+            'id', 'can_approve_without_ibv', 'ibv_skipped_at',
             'type',
             'type_display',
             'status',
@@ -487,6 +589,7 @@ class CustomerLoanDetailSerializer(serializers.ModelSerializer):
             'principal',
             'fee',
             'balance',
+            'scheduled_balance',
             'collected_amount',
             'collectedAmount',
             'previous_loan',
@@ -504,7 +607,7 @@ class CustomerLoanDetailSerializer(serializers.ModelSerializer):
             'has_government_id',
             'declined_at',
             'decline_reason',
-            'paymentSchedule',
+            'paymentSchedule', 'collection_mode',
             'holiday_warnings',
             'payoff_today',
             'unused_daily_interest',
@@ -537,7 +640,7 @@ class CustomerLoanDetailSerializer(serializers.ModelSerializer):
         cache = self.context.setdefault('_payoff_today_by_loan', {})
         loan_key = str(obj.id)
         if loan_key not in cache:
-            if obj.status not in ('active', 'defaulted'):
+            if not obj.funded_at:
                 cache[loan_key] = (None, None)
             else:
                 cache[loan_key] = LoanService.payoff_today_amount(obj)
@@ -558,7 +661,17 @@ class CustomerLoanDetailSerializer(serializers.ModelSerializer):
         return _loan_early_renewal(obj)
 
 
-class LoanSerializer(serializers.ModelSerializer):
+class LoanSerializer(AccountingBalanceMixin, serializers.ModelSerializer):
+    can_approve_without_ibv = serializers.SerializerMethodField()
+    ibv_skipped_at = serializers.DateTimeField(read_only=True)
+
+    def get_can_approve_without_ibv(self, loan):
+        from loans.ibv_policy import policy_for
+        return policy_for(loan) != 'mandatory'
+
+    balance = serializers.SerializerMethodField()
+    scheduled_balance = serializers.DecimalField(source='balance', max_digits=12, decimal_places=2, read_only=True)
+    collection_mode = serializers.CharField(read_only=True)
     """Full loan serializer with nested data."""
     customer = CustomerSerializer(read_only=True)
     customer_id = serializers.UUIDField(write_only=True, source='customer.id', required=False)
@@ -580,9 +693,9 @@ class LoanSerializer(serializers.ModelSerializer):
     class Meta:
         model = Loan
         fields = [
-            'id', 'customer', 'customer_id',
-            'type', 'type_display', 'principal', 'fee', 'total_amount', 'balance',
-            'status', 'status_display', 'is_active',
+            'id', 'customer', 'customer_id', 'can_approve_without_ibv', 'ibv_skipped_at',
+            'type', 'type_display', 'principal', 'fee', 'total_amount', 'balance', 'scheduled_balance',
+            'status', 'status_display', 'is_active', 'collection_mode',
             'ai_decision', 'ai_decision_display',
             'formula',
             'bank_account',
@@ -619,7 +732,8 @@ class LoanSerializer(serializers.ModelSerializer):
         return _loan_early_renewal(obj)
 
 
-class LoanListSerializer(serializers.ModelSerializer):
+class LoanListSerializer(AccountingBalanceMixin, serializers.ModelSerializer):
+    balance = serializers.SerializerMethodField()
     """List serializer aligned with current loans page."""
     customer_name = serializers.SerializerMethodField()
     customer_email = serializers.EmailField(source='customer.email', read_only=True)
@@ -743,7 +857,17 @@ class LoanCreateSerializer(serializers.ModelSerializer):
         model = Loan
         fields = ['customer', 'type', 'principal', 'fee', 'bank_account', 'notes', 'formula']
 
+    @transaction.atomic
     def create(self, validated_data):
+        from accounts.models import Customer
+        from .services import LoanService
+
+        customer = validated_data['customer']
+        Customer.objects.select_for_update().get(pk=customer.pk)
+        if customer.loans.filter(status__in=LoanService.BLOCKING_APPLICATION_STATUSES).exists():
+            raise serializers.ValidationError({
+                'customer': 'This customer already has an open loan or application. Use the renewal or refinance action when eligible.'
+            })
         principal = validated_data.get('principal', 0)
         fee = validated_data.get('fee', 0)
         validated_data['total_amount'] = principal + fee
@@ -806,6 +930,10 @@ class LoanReactivateSerializer(serializers.Serializer):
     )
 
     def validate(self, attrs):
+        if attrs.get('start_date') and attrs['start_date'] < timezone.localdate():
+            raise serializers.ValidationError({
+                'start_date': 'Start date cannot be earlier than today.'
+            })
         if attrs.get('frequency') != 'twice-monthly':
             return attrs
         days = attrs.get('month_days') or []
@@ -888,6 +1016,10 @@ class LoanScheduleAdjustSerializer(serializers.Serializer):
     notes = serializers.CharField(required=False, allow_blank=True)
 
     def validate(self, attrs):
+        if attrs.get('start_date') and attrs['start_date'] < timezone.localdate():
+            raise serializers.ValidationError({
+                'start_date': 'Start date cannot be earlier than today.'
+            })
         mode = attrs.get('calculation_mode') or 'payment_amount'
         if mode == 'payment_amount' and attrs.get('payment_amount') is None:
             raise serializers.ValidationError({
@@ -1044,8 +1176,15 @@ class BankHolidaySerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'year', 'created_at', 'updated_at']
 
 
+class BankHolidayUploadRowSerializer(serializers.Serializer):
+    """Upload rows may repeat a date that is already on the calendar."""
+
+    date = serializers.DateField()
+    name = serializers.CharField(max_length=255, trim_whitespace=True)
+
+
 class BankHolidayUploadSerializer(serializers.Serializer):
-    holidays = BankHolidaySerializer(many=True)
+    holidays = BankHolidayUploadRowSerializer(many=True)
 
 
 class CollectionSettingsSerializer(serializers.Serializer):
@@ -1071,4 +1210,35 @@ class LendingSettingsSerializer(serializers.Serializer):
         decimal_places=2,
         min_value=Decimal('0.00'),
         max_value=Decimal('100.00'),
+    )
+    payment_application_order = serializers.ChoiceField(
+        choices=['fees_interest_first', 'principal_first'],
+        required=False,
+    )
+    applications_ibv_policy = serializers.ChoiceField(choices=['mandatory', 'optional', 'not_required'], required=False)
+    renewal_ibv_policy = serializers.ChoiceField(choices=['mandatory', 'optional'], required=False)
+    renewals_enabled = serializers.BooleanField(required=False)
+    renewal_max_remaining_payments = serializers.IntegerField(
+        min_value=1,
+        max_value=2,
+        required=False,
+    )
+    renewal_min_repayment_percent = serializers.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        min_value=Decimal('1.00'),
+        max_value=Decimal('100.00'),
+        required=False,
+    )
+    renewal_stop_payment_policy = serializers.ChoiceField(
+        choices=['block', 'allow'],
+        required=False,
+    )
+    renewal_history_scope = serializers.ChoiceField(
+        choices=['current_loan', 'all_loans'],
+        required=False,
+    )
+    renewal_processing_policy = serializers.ChoiceField(
+        choices=['block', 'allow'],
+        required=False,
     )

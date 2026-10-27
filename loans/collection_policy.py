@@ -79,10 +79,12 @@ def loan_failure_counts(loan, *, since_recovery=False) -> dict:
         'other': 0,
         'total': 0,
     }
-    collections = loan.collection_payments.filter(status__in=['failed', 'returned'])
+    collections = loan.collection_payments.filter(status__in=['failed', 'returned', 'rejected'])
     if since_recovery and loan.collections_recovered_at:
-        # Delayed returns belong to the agreement under which the attempt began.
-        collections = collections.filter(initiated_at__gt=loan.collections_recovered_at)
+        # A delayed return belongs to the agreement under which it was sent.
+        collections = collections.filter(
+            initiated_at__gt=loan.collections_recovered_at,
+        )
     for collection in collections:
         kind = classify_failure_reason(collection.failure_reason)
         counts[kind] += 1
@@ -110,6 +112,17 @@ def problematic_reasons(counts: dict) -> list[str]:
 
 def is_problematic_counts(counts: dict) -> bool:
     return bool(problematic_reasons(counts))
+
+
+def stop_history_reason(loan, reason: str | None = None) -> str:
+    """Reason recorded when collections are stopped without a single return code."""
+    counts = loan_failure_counts(loan, since_recovery=True)
+    labels = problematic_reasons(counts)
+    if not labels and counts.get('total'):
+        labels.append(f"{counts['total']} returned collections")
+    if labels:
+        return 'Collections stopped: ' + ', '.join(labels)
+    return 'Auto-stopped after missed collections'
 
 
 def should_stop_collections(loan, reason: str | None) -> bool:
@@ -140,7 +153,7 @@ def should_auto_stop_loan(loan, reason: str | None) -> bool:
 
 def should_convert_defaulted_to_stopped(loan) -> bool:
     """Historical defaulted loans that were actually stopped, not in-collections."""
-    counts = loan_failure_counts(loan)
+    counts = loan_failure_counts(loan, since_recovery=True)
     if counts.get('account_closed'):
         return True
     if counts.get('total', 0) == 0:

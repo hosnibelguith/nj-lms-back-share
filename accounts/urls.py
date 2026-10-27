@@ -13,16 +13,18 @@ router.register(r'users', views.UserViewSet, basename='user')
 router.register(r'customers', views.CustomerViewSet, basename='customer')
 
 urlpatterns = [
+    path('portal/me/skip-ibv/', views.CustomerPortalSkipIbvView.as_view(), name='customer-skip-ibv'),
     path('', include(router.urls)),
     path('auth/csrf/', views.CsrfTokenView.as_view(), name='csrf-token'),
     path('auth/login/', views.LoginView.as_view(), name='login'),
     path('auth/logout/', views.LogoutView.as_view(), name='logout'),
     path('auth/me/', views.CurrentUserView.as_view(), name='current-user'),
     path('auth/refresh/', views.RefreshTokenView.as_view(), name='refresh-token'),
-    
+
     # Customer Portal Routes
     path('portal/apply/', views.CustomerApplyView.as_view(), name='customer-apply'),
     path('portal/set-password/', views.CustomerPasswordSetupView.as_view(), name='customer-password-setup'),
+    path('portal/signup/check-account/', views.CustomerAccountLookupView.as_view(), name='customer-account-lookup'),
     path('portal/signup/start/', views.CustomerSignupStartView.as_view(), name='customer-signup-start'),
     path('portal/signup/verify-phone/', views.CustomerSignupVerifyPhoneView.as_view(), name='customer-signup-verify-phone'),
     path('portal/password-reset/request/', views.CustomerPasswordResetRequestView.as_view(), name='customer-password-reset-request'),
@@ -57,6 +59,7 @@ urlpatterns = [
         views.CustomerPortalStartNewApplicationView.as_view(),
         name='customer-portal-start-new-application',
     ),
+    path('portal/me/start-renewal/', views.CustomerPortalStartRenewalView.as_view(), name='customer-portal-start-renewal'),
     path(
         'portal/me/start-early-renewal/',
         views.CustomerPortalStartEarlyRenewalView.as_view(),
@@ -76,6 +79,11 @@ urlpatterns = [
         'portal/me/contract-preview/',
         views.CustomerPortalContractPreviewView.as_view(),
         name='customer-portal-contract-preview',
+    ),
+    path(
+        'portal/me/contracts/<uuid:contract_id>/download/',
+        views.CustomerPortalContractDownloadView.as_view(),
+        name='customer-portal-contract-download',
     ),
     path(
         'portal/me/sign-contract/',

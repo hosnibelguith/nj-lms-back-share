@@ -12,7 +12,7 @@ from accounts.views import LoginView, LogoutView, CurrentUserView, RefreshTokenV
 from banking.views import (
     BankConnectionViewSet, BankAccountViewSet, BankTransactionViewSet,
     FinancialAnalysisReportViewSet, FlinksWebhookView, ConnectBankView,
-    ResetPendingBankConnectionView, RetryFlinksSyncView,
+    ResetPendingBankConnectionView, RetryFlinksSyncView, ResumeBankVerificationView,
     CustomerPortalBankingStatusView, CustomerPortalBankAccountsView
 )
 from banking.webhooks import MohawkBankingAnalysisWebhookView
@@ -60,6 +60,7 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/', include('accounts.urls')),
 
+    path('api/banking/resume/', ResumeBankVerificationView.as_view(), name='bank-resume'),
     # Banking endpoints
     path('api/banking/connect/', ConnectBankView.as_view(), name='bank-connect'),
     path(
@@ -76,7 +77,7 @@ urlpatterns = [
     path('api/portal/me/bank-accounts/', CustomerPortalBankAccountsView.as_view(), name='customer-portal-bank-accounts'),
     # API routes
     path('api/', include(router.urls)),
-    
+
     # Webhook endpoints
     path('api/webhooks/flinks/', FlinksWebhookView.as_view(), name='flinks-webhook'),
     path('api/webhooks/twilio/', TwilioWebhookView.as_view(), name='twilio-webhook'),
@@ -86,7 +87,7 @@ urlpatterns = [
         MohawkBankingAnalysisWebhookView.as_view(),
         name='mohawk-banking-analysis-webhook',
     ),
-    
+
     # Health check for Heroku
     path('health/', lambda r: __import__('django.http', fromlist=['JsonResponse']).JsonResponse({'status': 'ok'}), name='health'),
 ]

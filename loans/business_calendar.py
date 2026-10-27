@@ -121,6 +121,92 @@ def iter_unadjusted_dates(
         yield unadjusted_date_at(start_date, index, frequency_days)
 
 
+def _easter_sunday(year: int) -> date:
+    """Gregorian Easter Sunday."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    shift = (weekday - first.weekday()) % 7
+    return first + timedelta(days=shift + 7 * (n - 1))
+
+
+def _victoria_day(year: int) -> date:
+    """Monday on or immediately before May 24."""
+    may_24 = date(year, 5, 24)
+    return may_24 - timedelta(days=(may_24.weekday() - 0) % 7)
+
+
+def canadian_bank_holidays(year: int) -> list:
+    """Payments Canada system-closure dates for one year.
+
+    These are the federal statutory holidays that close EFT. A Saturday or
+    Sunday holiday is stored on the following open weekday. Provincial days
+    such as Family Day and the Civic Holiday are not included, because they
+    do not close the payment system.
+    """
+    actuals = [
+        (date(year, 1, 1), "New Year's Day"),
+        (_easter_sunday(year) - timedelta(days=2), "Good Friday"),
+        (_victoria_day(year), "Victoria Day"),
+        (date(year, 7, 1), "Canada Day"),
+        (_nth_weekday(year, 9, 0, 1), "Labour Day"),
+        (date(year, 9, 30), "National Day for Truth and Reconciliation"),
+        (_nth_weekday(year, 10, 0, 2), "Thanksgiving"),
+        (date(year, 11, 11), "Remembrance Day"),
+        (date(year, 12, 25), "Christmas Day"),
+        (date(year, 12, 26), "Boxing Day"),
+    ]
+    closures = {}
+    for actual, name in actuals:
+        closure = actual
+        if actual.weekday() >= 5:
+            closure = actual + timedelta(days=(7 - actual.weekday()))
+        while closure in closures or closure.weekday() >= 5:
+            closure += timedelta(days=1)
+            if closure.weekday() >= 5:
+                closure += timedelta(days=(7 - closure.weekday()))
+        closures[closure] = name
+    return sorted(closures.items())
+
+
+def ensure_canadian_bank_holidays(model=None) -> int:
+    """Insert any missing Payments Canada closures for the managed years.
+
+    An existing date is left unchanged, so a holiday staff already entered
+    keeps its name.
+    """
+    if model is None:
+        from .models import BankHoliday
+
+        model = BankHoliday
+    created = 0
+    for year in MANAGED_HOLIDAY_YEARS:
+        for holiday_date, name in canadian_bank_holidays(year):
+            _, was_created = model.objects.get_or_create(
+                date=holiday_date,
+                defaults={"name": name},
+            )
+            if was_created:
+                created += 1
+    return created
+
+
 def holiday_dates_for_years(years) -> set:
     from .models import BankHoliday
 

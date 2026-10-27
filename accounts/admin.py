@@ -12,6 +12,8 @@ class LenderAdmin(admin.ModelAdmin):
         "nsf_fee_amount",
         "brokerage_percent",
         "interest_percent",
+        "payment_application_order",
+        "renewals_enabled",
         "is_active",
         "updated_at",
     )

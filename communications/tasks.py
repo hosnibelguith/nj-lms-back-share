@@ -169,16 +169,16 @@ def send_email(self, communication_id: str, tenant_database_alias: str = None):
     Send an email using the configured email provider.
     """
     from .models import Communication
-    
+
     try:
         communication = Communication.objects.select_related('customer').get(id=communication_id)
-        
+
         if communication.status != 'pending':
             logger.warning(f"Communication {communication_id} not pending, skipping")
             return
-        
+
         logger.info(f"Sending email {communication_id} to {communication.to_address}")
-        
+
         # Send via email provider (SendGrid, SES, etc.)
         success, external_id, error = _send_email_via_provider(
             to=communication.to_address,
@@ -186,7 +186,7 @@ def send_email(self, communication_id: str, tenant_database_alias: str = None):
             content=communication.content,
             html_content=communication.html_content
         )
-        
+
         if success:
             communication.status = 'sent'
             communication.sent_at = timezone.now()
@@ -194,13 +194,13 @@ def send_email(self, communication_id: str, tenant_database_alias: str = None):
         else:
             communication.status = 'failed'
             communication.error_message = error
-        
+
         communication.save()
-        
+
         logger.info(f"Email {communication_id} {'sent' if success else 'failed'}")
         if success:
             _log_template_send_activity(communication)
-        
+
     except Communication.DoesNotExist:
         logger.error(f"Communication not found: {communication_id}")
     except Exception as e:
@@ -291,6 +291,9 @@ def send_loan_workflow_reminders(tenant_database_alias: str = None):
         is_active=True,
     )
     for loan in ibv_loans:
+        from loans.ibv_policy import policy_for
+        if policy_for(loan) != 'mandatory':
+            continue
         max_days = _setting_int(
             "LOAN_WORKFLOW_REMINDER_MAX_DAYS",
             getattr(settings, "LOAN_WORKFLOW_REMINDER_MAX_DAYS", 3),
@@ -439,13 +442,13 @@ def send_bulk_sms(customer_ids: list, message: str, loan_id: str = None, tenant_
     """
     from accounts.models import Customer
     from .models import Communication
-    
+
     communications = []
-    
+
     for customer_id in customer_ids:
         try:
             customer = Customer.objects.get(id=customer_id)
-            
+
             communication = Communication.objects.create(
                 customer=customer,
                 loan_id=loan_id,
@@ -455,18 +458,18 @@ def send_bulk_sms(customer_ids: list, message: str, loan_id: str = None, tenant_
                 content=message,
                 status='pending'
             )
-            
+
             communications.append(communication)
-            
+
             # Queue individual SMS task
             send_sms.delay(
                 str(communication.id),
                 tenant_database_alias=tenant_database_alias or get_current_tenant_database(),
             )
-            
+
         except Customer.DoesNotExist:
             logger.warning(f"Customer not found: {customer_id}")
-    
+
     return f"Queued {len(communications)} SMS messages"
 
 
@@ -484,13 +487,13 @@ def send_bulk_email(
     """
     from accounts.models import Customer
     from .models import Communication
-    
+
     communications = []
-    
+
     for customer_id in customer_ids:
         try:
             customer = Customer.objects.get(id=customer_id)
-            
+
             communication = Communication.objects.create(
                 customer=customer,
                 loan_id=loan_id,
@@ -502,18 +505,18 @@ def send_bulk_email(
                 html_content=html_content,
                 status='pending'
             )
-            
+
             communications.append(communication)
-            
+
             # Queue individual email task
             send_email.delay(
                 str(communication.id),
                 tenant_database_alias=tenant_database_alias or get_current_tenant_database(),
             )
-            
+
         except Customer.DoesNotExist:
             logger.warning(f"Customer not found: {customer_id}")
-    
+
     return f"Queued {len(communications)} emails"
 
 
@@ -531,11 +534,11 @@ def send_template_message(
     from accounts.models import Customer
     from loans.models import Loan
     from .models import Communication, CommunicationTemplate
-    
+
     try:
         customer = Customer.objects.get(id=customer_id)
         template = CommunicationTemplate.objects.get(id=template_id, is_active=True)
-        
+
         # Build context
         context = {
             'customer_name': customer.full_name,
@@ -543,7 +546,7 @@ def send_template_message(
             'customer_email': customer.email,
             'customer_phone': customer.phone,
         }
-        
+
         if loan_id:
             try:
                 loan = Loan.objects.get(id=loan_id)
@@ -554,13 +557,13 @@ def send_template_message(
                 })
             except Loan.DoesNotExist:
                 pass
-        
+
         if extra_context:
             context.update(extra_context)
-        
+
         # Render template
         rendered = template.render(context)
-        
+
         # Create communication
         if template.type == 'email':
             communication = Communication.objects.create(
@@ -594,9 +597,9 @@ def send_template_message(
                 str(communication.id),
                 tenant_database_alias=tenant_database_alias or get_current_tenant_database(),
             )
-        
+
         return str(communication.id)
-        
+
     except Customer.DoesNotExist:
         logger.error(f"Customer not found: {customer_id}")
     except CommunicationTemplate.DoesNotExist:

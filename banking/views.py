@@ -27,6 +27,7 @@ from .serializers import (
 from .tasks import (
     fetch_flinks_accounts_only,
     queue_flinks_gad_repull,
+    _is_mfa_awaiting_error,
     UNSUPPORTED_IBV_REASON_CODE,
 )
 
@@ -153,7 +154,7 @@ class ConnectBankView(CustomerPortalBaseView):
                 "message": "Banking verification completed.",
                 "status": "COMPLETED",
             }, status=status.HTTP_200_OK)
-        
+
         BankConnection.objects.filter(customer=customer, is_active=True).update(is_active=False)
 
         connection = BankConnection.objects.create(
@@ -164,7 +165,7 @@ class ConnectBankView(CustomerPortalBaseView):
             sync_status='pending',
         )
 
-        fetch_flinks_accounts_only.delay(str(connection.id))
+        fetch_flinks_accounts_only.delay(str(connection.id), most_recent_cached=True)
         logger.info(
             'Flinks sync task queued customer_id=%s connection_id=%s login_id=%s',
             customer.id,
@@ -248,6 +249,10 @@ class RetryFlinksSyncView(CustomerPortalBaseView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        if _is_mfa_awaiting_error(connection.sync_error or ''):
+            return Response({'error': 'Complete your bank security check to continue.',
+                             'requires_bank_action': True}, status=409)
+
         try:
             queue_flinks_gad_repull(connection, user=request.user)
         except ValueError as exc:
@@ -283,7 +288,16 @@ class CustomerPortalBankingStatusView(CustomerPortalBaseView):
             else None
         )
 
+        from loans.ibv_policy import current_application, can_skip_ibv, policy_for
+        application = current_application(customer)
         payload = {
+            'requires_bank_action': bool(
+                connection and connection.sync_status != 'synced'
+                and (not customer.banking_verified or customer.ibv_refill_requested)
+                and _is_mfa_awaiting_error(connection.sync_error or '')
+            ),
+            'ibv_policy': policy_for(application),
+            'can_skip_ibv': can_skip_ibv(application),
             'banking_verified': customer.banking_verified,
             'onboarding_stage': customer.onboarding_stage,
             'has_connection': connection is not None,
@@ -584,3 +598,32 @@ class FlinksWebhookView(APIView):
         # Always 200 so Flinks does not hammer retries on business rejects;
         # sync outcome is in the body for ops.
         return Response(result, status=status.HTTP_200_OK)
+
+
+class ResumeBankVerificationView(CustomerPortalBaseView):
+    """Resume the authenticated customer's bank security check, on explicit action."""
+    def post(self, request):
+        import requests
+        from .recovery import prepare_bank_recovery
+
+        customer = self.get_customer(request)
+        if customer.banking_verified and not customer.ibv_refill_requested:
+            return Response({'status': 'COMPLETED'})
+        connection = customer.bank_connections.filter(
+            is_active=True, provider='flinks',
+        ).exclude(login_id='').order_by('-created_at').first()
+        if not connection:
+            return Response({'status': 'RECONNECT'})
+        if not _is_mfa_awaiting_error(connection.sync_error or ''):
+            return Response({'error': 'Refresh your banking status before continuing.'}, status=409)
+        try:
+            result = prepare_bank_recovery(connection)
+        except requests.RequestException:
+            return Response({'error': 'Your bank did not respond. Please try again or reconnect your bank.'}, status=503)
+        if result['status'] == 'SYNCING':
+            # Retrieve the session just authorized, without prompting MFA again.
+            connection.sync_status = 'pending'
+            connection.sync_error = None
+            connection.save(update_fields=['sync_status', 'sync_error', 'updated_at'])
+            fetch_flinks_accounts_only.delay(str(connection.id), most_recent_cached=True)
+        return Response(result)
