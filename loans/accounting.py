@@ -207,7 +207,23 @@ def account_payload(loan):
             continue
         rows.remove(attempt)
         rows.insert(rows.index(fee), attempt)
+    # Presentation dates must not change ledger dates or accounting order.
+    collections = {str(item.pk): item for item in loan.collection_payments.select_related('payment')}
+    def local_day(value):
+        return timezone.localtime(value).date().isoformat() if value else None
+
     for row in rows:
+        prefix, _, collection_id = row['id'].partition(':')
+        collection = collections.get(collection_id) if prefix in ('collection', 'attempt') else None
+        if collection is not None:
+            scheduled = collection.payment.scheduled_date if collection.payment_id else None
+            row.update({
+                'display_date': str(scheduled) if scheduled else local_day(collection.initiated_at),
+                'scheduled_date': str(scheduled) if scheduled else None,
+                'processing_date': local_day(collection.initiated_at),
+                'settled_date': local_day(collection.settled_at),
+                'returned_date': local_day(collection.returned_at),
+            })
         row.setdefault('balance_before', None)
         row.pop('_sequence')
     return {
