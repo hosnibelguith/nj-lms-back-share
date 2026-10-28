@@ -974,6 +974,7 @@ class LoanDeclineSerializer(serializers.Serializer):
         'new job',
         'Unacceptable bank',
         'Unsupported bank',
+        'withdrawal all',
     )
 
     reason = serializers.ChoiceField(choices=[(r, r) for r in ALLOWED_REASONS])

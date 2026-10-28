@@ -173,6 +173,34 @@ class LoanViewSet(viewsets.ModelViewSet):
             status__in=cls.TERMINAL_FUNDING_FAILURE_STATUSES,
         )
 
+    @staticmethod
+    def _param_values(raw):
+        """Comma-separated filter values (a single value still works)."""
+        return [part.strip() for part in (raw or '').split(',') if part.strip()]
+
+    @classmethod
+    def _status_bucket_q(cls, value):
+        """One status filter value; the funding buckets match status_summary's counts."""
+        if value in ('eft_active', 'interac_active'):
+            return Loan.active_status_filter(value.removesuffix('_active'))
+        if value not in ('funding_failed', 'approved_pending_signature', 'approved_pending_funding'):
+            return Q(status=value)
+        from contracts.models import Contract
+
+        active_funding = FundedPayment.objects.filter(
+            loan_id=OuterRef('pk'),
+            status__in=['processing', 'completed'],
+        )
+        awaiting_funding = Q(status='pending_funding') & ~Exists(active_funding)
+        if value == 'funding_failed':
+            return awaiting_funding & Exists(cls._failed_funding_exists())
+        signed = Q(contract_signed_at__isnull=False) | Exists(
+            Contract.objects.filter(loan_id=OuterRef('pk'), status='signed')
+        )
+        if value == 'approved_pending_signature':
+            return awaiting_funding & ~signed
+        return awaiting_funding & signed
+
     @classmethod
     def _annotate_funding_failure(cls, qs):
         latest_failed = FundedPayment.objects.filter(
@@ -283,14 +311,11 @@ class LoanViewSet(viewsets.ModelViewSet):
 
         status_param = None if ignore_status else self.request.query_params.get('status')
         if status_param:
-            statuses = [part.strip() for part in status_param.split(',') if part.strip()]
+            statuses = self._param_values(status_param)
             if statuses:
                 status_query = Q()
                 for value in statuses:
-                    if value in ('eft_active', 'interac_active'):
-                        status_query |= Loan.active_status_filter(value.removesuffix('_active'))
-                    else:
-                        status_query |= Q(status=value)
+                    status_query |= self._status_bucket_q(value)
                 qs = qs.filter(status_query)
             # Pending Funding tab = still needs funding (not already sent / in progress).
             if statuses == ['pending_funding']:
@@ -311,15 +336,15 @@ class LoanViewSet(viewsets.ModelViewSet):
                 contracts__status='signed'
             )
 
-        ai_decision_param = self.request.query_params.get('ai_decision')
-        if ai_decision_param:
-            qs = qs.filter(ai_decision=ai_decision_param)
-        decline_reason_param = (self.request.query_params.get('decline_reason') or '').strip()
-        if decline_reason_param:
-            qs = qs.filter(status='human_declined').filter(
-                Q(decline_reason=decline_reason_param)
-                | Q(decline_reason__startswith=f'{decline_reason_param}\n')
-            )
+        ai_decisions = self._param_values(self.request.query_params.get('ai_decision'))
+        if ai_decisions:
+            qs = qs.filter(ai_decision__in=ai_decisions)
+        decline_reasons = self._param_values(self.request.query_params.get('decline_reason'))
+        if decline_reasons:
+            reason_query = Q()
+            for reason in decline_reasons:
+                reason_query |= Q(decline_reason=reason) | Q(decline_reason__startswith=f'{reason}\n')
+            qs = qs.filter(status='human_declined').filter(reason_query)
 
         ibv_status_param = self.request.query_params.get('ibv_status')
         if ibv_status_param == 'pending':
@@ -335,9 +360,9 @@ class LoanViewSet(viewsets.ModelViewSet):
         if loan_type:
             qs = qs.filter(type=loan_type)
 
-        province = self.request.query_params.get('province')
-        if province:
-            qs = qs.filter(customer__province=province)
+        provinces = self._param_values(self.request.query_params.get('province'))
+        if provinces:
+            qs = qs.filter(customer__province__in=provinces)
 
         source = self.request.query_params.get('source')
         if source:
@@ -451,7 +476,7 @@ class LoanViewSet(viewsets.ModelViewSet):
             'customer_name': 'customer__first_name',
             '-customer_name': '-customer__first_name',
         }
-        if decline_reason_param:
+        if decline_reasons:
             qs = qs.order_by('-declined_at', '-created_at')
         elif ordering in allowed_ordering:
             qs = qs.order_by(allowed_ordering[ordering])
