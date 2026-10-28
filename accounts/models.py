@@ -79,6 +79,9 @@ class Lender(models.Model):
         choices=[('block', 'Block'), ('allow', 'Allow')],
         default='block',
     )
+    # How each renewal rule joins the rules before it: {"repayment_percent": "or", ...}.
+    # Missing keys mean "and", so lenders keep the original all-rules-required behaviour.
+    renewal_rule_operators = models.JSONField(default=dict, blank=True)
     is_active = models.BooleanField(default=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

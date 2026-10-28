@@ -26,6 +26,27 @@ IN_PROGRESS_APPLICATION_STATUSES = (
 EARLY_RENEWAL_TEMPLATE_NAME = 'Early Renewal Offer'
 MIN_COMPLETED_PAYMENTS = 1
 
+# Owner-configurable renewal rules, in the order they are shown and combined.
+# Each rule after the first joins the result so far with "and" or "or".
+RENEWAL_RULES = (
+    ('remaining_payments', 'Payments remaining'),
+    ('repayment_percent', 'Minimum repayment'),
+    ('completed_payments', 'Completed payments'),
+    ('stop_payment', 'No stop payment'),
+    ('processing', 'No processing payment'),
+)
+RENEWAL_RULE_OPERATORS = ('and', 'or')
+
+
+def normalize_rule_operators(raw) -> dict:
+    """One operator per rule after the first; anything unknown falls back to "and"."""
+    raw = raw if isinstance(raw, dict) else {}
+    operators = {}
+    for key, _label in RENEWAL_RULES[1:]:
+        value = str(raw.get(key) or 'and').lower()
+        operators[key] = value if value in RENEWAL_RULE_OPERATORS else 'and'
+    return operators
+
 
 def money(value) -> Decimal:
     from loans.services import LoanService
@@ -71,6 +92,7 @@ def renewal_rules(lender=None) -> dict:
         'history_scope': history_scope,
         'processing_policy': processing_policy,
         'min_completed_payments': MIN_COMPLETED_PAYMENTS,
+        'rule_operators': normalize_rule_operators(getattr(lender, 'renewal_rule_operators', None)),
         'lender': lender,
     }
 
@@ -248,6 +270,97 @@ def remaining_window_for_loan(loan: Loan) -> dict:
     }
 
 
+def _processing_failure(loan: Loan, rules: dict) -> str | None:
+    # The installment before the last one may be processing. That pattern
+    # is a refinance, so it stays inside the remaining-payment window.
+    if has_processing_payment(loan) and not penultimate_is_processing(loan):
+        return 'Early renewal is unavailable while a collection is processing.'
+    return None
+
+
+def _stop_payment_failure(loan: Loan, rules: dict) -> str | None:
+    if not stop_payment_blocks(loan, rules):
+        return None
+    if rules['history_scope'] == 'all_loans':
+        return 'Early renewal is blocked by a stop payment on this customer\'s loans.'
+    return 'Early renewal is blocked by a stop payment on this loan.'
+
+
+def _no_payments_left_failure(loan: Loan, rules: dict) -> str | None:
+    if remaining_payment_count(loan) < 1:
+        return 'Early renewal is only available while payments are still remaining.'
+    return None
+
+
+def _remaining_payments_failure(loan: Loan, rules: dict) -> str | None:
+    max_remaining = rules['max_remaining']
+    if remaining_payment_count(loan) <= max_remaining:
+        return None
+    if max_remaining == 1:
+        return 'Early renewal for this loan is available with 1 payment left.'
+    return f'Early renewal for this loan is available with 1 to {max_remaining} payments left.'
+
+
+def _completed_payments_failure(loan: Loan, rules: dict) -> str | None:
+    if completed_payment_count(loan) < rules['min_completed_payments']:
+        return 'At least one payment must be successfully completed before renewal.'
+    return None
+
+
+def _repayment_percent_failure(loan: Loan, rules: dict) -> str | None:
+    collected = successfully_collected_amount(loan)
+    required = required_collected_amount(loan, rules)
+    if collected >= required:
+        return None
+    return (
+        f'Completed collections of ${collected} are below the required '
+        f'${required} ({rules["min_repayment_percent"]}% of the original cash principal).'
+    )
+
+
+def _no_balance_failure(loan: Loan, rules: dict) -> str | None:
+    if money(loan.balance or Decimal('0.00')) <= 0:
+        return 'There is no remaining balance to renew against.'
+    return None
+
+
+def _renewal_checks(rules: dict) -> list:
+    """(rule key, check) in the long-standing message order.
+
+    A None key is always required. A rule the owner set to Allow is left out,
+    so it can never make an OR combination pass on its own.
+    """
+    checks = []
+    if rules['processing_policy'] == 'block':
+        checks.append(('processing', _processing_failure))
+    if rules['stop_payment_policy'] == 'block':
+        checks.append(('stop_payment', _stop_payment_failure))
+    checks += [
+        (None, _no_payments_left_failure),
+        ('remaining_payments', _remaining_payments_failure),
+        ('completed_payments', _completed_payments_failure),
+        ('repayment_percent', _repayment_percent_failure),
+        (None, _no_balance_failure),
+    ]
+    return checks
+
+
+def rules_pass(failures: dict, operators: dict) -> bool:
+    """Combine the active rules left to right with the owner's AND/OR operators."""
+    result = None
+    for key, _label in RENEWAL_RULES:
+        if key not in failures:
+            continue
+        passed = failures[key] is None
+        if result is None:
+            result = passed
+        elif operators.get(key) == 'or':
+            result = result or passed
+        else:
+            result = result and passed
+    return True if result is None else result
+
+
 def early_renewal_ineligible_reason(loan: Loan) -> str | None:
     rules = rules_for_loan(loan)
     if not rules['enabled']:
@@ -256,39 +369,27 @@ def early_renewal_ineligible_reason(loan: Loan) -> str | None:
         return 'Early renewal is only available on an active collecting loan.'
     if is_arrive_customer(loan.customer):
         return 'Early renewal is not available for Arrive applications.'
-    if rules['processing_policy'] == 'block' and has_processing_payment(loan):
-        # The installment before the last one may be processing. That pattern
-        # is a refinance, so it stays inside the remaining-payment window.
-        if not penultimate_is_processing(loan):
-            return 'Early renewal is unavailable while a collection is processing.'
-    if stop_payment_blocks(loan, rules):
-        if rules['history_scope'] == 'all_loans':
-            return 'Early renewal is blocked by a stop payment on this customer\'s loans.'
-        return 'Early renewal is blocked by a stop payment on this loan.'
-    window = remaining_window_for_loan(loan)
-    remaining = window['remaining_payments']
-    max_remaining = window['max_remaining']
-    if remaining < 1:
-        return 'Early renewal is only available while payments are still remaining.'
-    if remaining > max_remaining:
-        if max_remaining == 1:
-            return 'Early renewal for this loan is available with 1 payment left.'
-        return (
-            f'Early renewal for this loan is available with 1 to {max_remaining} '
-            'payments left.'
-        )
-    if completed_payment_count(loan) < rules['min_completed_payments']:
-        return 'At least one payment must be successfully completed before renewal.'
-    collected = successfully_collected_amount(loan)
-    required = required_collected_amount(loan, rules)
-    if collected < required:
-        return (
-            f'Completed collections of ${collected} are below the required '
-            f'${required} ({rules["min_repayment_percent"]}% of the original cash principal).'
-        )
-    if money(loan.balance or Decimal('0.00')) <= 0:
-        return 'There is no remaining balance to renew against.'
-    return None
+
+    checks = _renewal_checks(rules)
+    operators = rules['rule_operators']
+    if all(value == 'and' for value in operators.values()):
+        # Every rule is required: stop at the first failure.
+        for _key, check in checks:
+            reason = check(loan, rules)
+            if reason:
+                return reason
+        return None
+
+    for key, check in checks:
+        if key is None:
+            reason = check(loan, rules)
+            if reason:
+                return reason
+    failures = {key: check(loan, rules) for key, check in checks if key is not None}
+    if rules_pass(failures, operators):
+        return None
+    reasons = [reason for reason in failures.values() if reason]
+    return 'Renewal rules not met: ' + ' '.join(reasons)
 
 
 def is_early_renewal_eligible(loan: Loan) -> bool:

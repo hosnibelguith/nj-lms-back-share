@@ -419,3 +419,99 @@ class RenewalSettingsTests(APITestCase):
         self.customer.lender = self.lender
         self.customer.save(update_fields=["lender"])
         self.assertFalse(is_early_renewal_eligible(one_left))
+
+    def _use_operators(self, **operators):
+        self.lender.renewal_rule_operators = operators
+        self.lender.save(update_fields=["renewal_rule_operators"])
+
+    def test_or_lets_either_rule_qualify(self):
+        # 1 payment left OR 100% of the cash principal collected.
+        self._use_operators(repayment_percent="or")
+        fully_repaid = self._loan(remaining=2, collected=Decimal("500.00"))
+        self.assertFalse(is_early_renewal_eligible(self._loan(remaining=2, collected=Decimal("100.00"))))
+        self.assertTrue(is_early_renewal_eligible(fully_repaid))
+        self.assertTrue(is_early_renewal_eligible(self._loan(remaining=1, collected=Decimal("100.00"))))
+
+        neither = self._loan(remaining=2, collected=Decimal("100.00"))
+        reason = early_renewal_ineligible_reason(neither)
+        self.assertTrue(reason.startswith("Renewal rules not met:"), reason)
+        self.assertIn("1 payment left", reason)
+        self.assertIn("below the required", reason)
+
+    def test_or_is_combined_left_to_right_with_later_and_rules(self):
+        # (1 payment left OR fully repaid) AND no stop payment.
+        self._use_operators(repayment_percent="or")
+        loan = self._loan(remaining=2, collected=Decimal("500.00"))
+        CollectionPayment.objects.create(
+            loan=loan, amount=Decimal("40.00"), status="failed", failure_reason="EftFailedStopPayment",
+        )
+        self.assertFalse(is_early_renewal_eligible(loan))
+        self.assertIn("stop payment", early_renewal_ineligible_reason(loan))
+
+        # ... OR no stop payment: the stop payment no longer blocks on its own.
+        self._use_operators(repayment_percent="or", stop_payment="or")
+        stopped_but_one_left = self._loan(remaining=1, collected=Decimal("100.00"))
+        CollectionPayment.objects.create(
+            loan=stopped_but_one_left, amount=Decimal("40.00"), status="failed",
+            failure_reason="EftFailedStopPayment",
+        )
+        self.assertTrue(is_early_renewal_eligible(stopped_but_one_left))
+
+    def test_rule_set_to_allow_never_makes_or_pass(self):
+        self.lender.renewal_processing_policy = "allow"
+        self.lender.renewal_stop_payment_policy = "allow"
+        self.lender.save(update_fields=["renewal_processing_policy", "renewal_stop_payment_policy"])
+        self._use_operators(stop_payment="or", processing="or")
+        self.assertFalse(is_early_renewal_eligible(self._loan(remaining=2, collected=Decimal("100.00"))))
+
+    def test_always_required_checks_ignore_or(self):
+        self._use_operators(
+            repayment_percent="or", completed_payments="or", stop_payment="or", processing="or",
+        )
+        no_balance = self._loan(remaining=1)
+        Loan.objects.filter(pk=no_balance.pk).update(balance=Decimal("0.00"))
+        no_balance.refresh_from_db()
+        self.assertEqual(
+            early_renewal_ineligible_reason(no_balance),
+            "There is no remaining balance to renew against.",
+        )
+        nothing_left = self._loan(remaining=0)
+        self.assertIn("payments are still remaining", early_renewal_ineligible_reason(nothing_left))
+        self.lender.renewals_enabled = False
+        self.lender.save(update_fields=["renewals_enabled"])
+        self.assertFalse(is_early_renewal_eligible(self._loan(remaining=1)))
+
+    def test_settings_api_saves_rule_operators(self):
+        self.client.force_authenticate(self.staff)
+        initial = self.client.get("/api/loans/lending-settings/")
+        self.assertEqual(
+            initial.data["renewal_rule_operators"],
+            {"repayment_percent": "and", "completed_payments": "and", "stop_payment": "and", "processing": "and"},
+        )
+        saved = self.client.patch(
+            "/api/loans/lending-settings/",
+            {
+                "nsf_fee_amount": "50.00",
+                "brokerage_percent": "70.00",
+                "interest_percent": "35.00",
+                "renewal_rule_operators": {"repayment_percent": "or"},
+            },
+            format="json",
+        )
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(saved.data["renewal_rule_operators"]["repayment_percent"], "or")
+        self.assertEqual(saved.data["renewal_rule_operators"]["stop_payment"], "and")
+        self.lender.refresh_from_db()
+        self.assertEqual(self.lender.renewal_rule_operators["repayment_percent"], "or")
+
+        rejected = self.client.patch(
+            "/api/loans/lending-settings/",
+            {
+                "nsf_fee_amount": "50.00",
+                "brokerage_percent": "70.00",
+                "interest_percent": "35.00",
+                "renewal_rule_operators": {"remaining_payments": "or", "repayment_percent": "xor"},
+            },
+            format="json",
+        )
+        self.assertEqual(rejected.status_code, 400)

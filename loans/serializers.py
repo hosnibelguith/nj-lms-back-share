@@ -1243,3 +1243,15 @@ class LendingSettingsSerializer(serializers.Serializer):
         choices=['block', 'allow'],
         required=False,
     )
+    renewal_rule_operators = serializers.DictField(
+        child=serializers.ChoiceField(choices=['and', 'or']),
+        required=False,
+    )
+
+    def validate_renewal_rule_operators(self, value):
+        from loans.renewal import RENEWAL_RULES, normalize_rule_operators
+
+        unknown = set(value) - {key for key, _label in RENEWAL_RULES[1:]}
+        if unknown:
+            raise serializers.ValidationError(f'Unknown renewal rules: {", ".join(sorted(unknown))}.')
+        return normalize_rule_operators(value)

@@ -55,6 +55,8 @@ class LoanService:
             .order_by('-created_at')
             .first()
         )
+        from loans.renewal import normalize_rule_operators
+
         default_brokerage = (
             default_formula.brokerage_percent
             if default_formula is not None
@@ -112,6 +114,9 @@ class LoanService:
                 else 'block'
             ),
             'renewal_min_completed_payments': 1,
+            'renewal_rule_operators': normalize_rule_operators(
+                getattr(lender, 'renewal_rule_operators', None)
+            ),
         }
 
     @staticmethod
