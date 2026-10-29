@@ -102,8 +102,11 @@ class FlatInterestScheduleTests(TestCase):
         self.assertTrue(rows)
         self.assertEqual(projection[str(rows[-1].pk)]['balance_after'], '0.00')
         self.assertTrue(all(D(v['credit']) == 0 for v in projection.values()))
-        cap = LoanService.regular_installment_amount(loan)
-        self.assertTrue(all(p.amount <= cap for p in rows), [p.amount for p in rows])
+        protected = set(LoanService._protected_in_flight_payments(loan).values_list('pk', flat=True))
+        editable = [p.amount for p in rows if p.pk not in protected
+                    and not LoanService.is_non_installment_fee_payment(p)]
+        if editable:
+            self.assertLessEqual(max(editable) - min(editable), D('0.01'))
         self.assertEqual(loan.balance, sum((p.amount for p in rows), D('0')))
 
     def test_new_applications_use_flat_interest_and_other_loans_stay_legacy(self):

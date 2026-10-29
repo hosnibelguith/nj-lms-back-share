@@ -38,6 +38,18 @@ class LoanService:
         return value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
     @staticmethod
+    def equal_installment_amounts(total: Decimal, count: int) -> list[Decimal]:
+        """Split a monetary total exactly, assigning spare cents earliest first."""
+        total = LoanService.money(total)
+        if count <= 0 or total < 0:
+            raise ValueError("A nonnegative total and positive payment count are required.")
+        cents, extra = divmod(int(total * 100), count)
+        return [
+            Decimal(cents + (index < extra)) / Decimal("100")
+            for index in range(count)
+        ]
+
+    @staticmethod
     def _lender_for_customer(customer: Customer | None) -> Lender:
         if customer is not None and getattr(customer, 'lender_id', None):
             return customer.lender
@@ -2207,119 +2219,191 @@ class LoanService:
 
         Every day until the last installment earns flat interest on X, so a
         longer term (NSF recovery, deferral, adjusted schedule) automatically
-        includes the interest for its extra days. Installments stay at the
-        regular amount (cap); only the last one differs, and it leaves $0.
-        In-flight (pending) rows are never changed. Returns True on change.
+        includes the interest for its extra days. Divide the revised amount
+        across editable installments on their existing dates, with at most a
+        cent between amounts. Pending/processing rows and separate fee rows
+        are never redistributed. Returns True on change.
         """
         money = LoanService.money
         if not LoanService.uses_initial_balance_interest(loan) or not loan.funded_at:
             return False
-        if loan.status not in ('active', 'defaulted', 'stopped'):
+        if loan.status not in ("active", "defaulted", "stopped"):
             return False
         quote = LoanService.daily_payoff_breakdown(loan, check_stored_balance=False)
-        if not quote.get('daily_payoff_available'):
+        if not quote.get("daily_payoff_available"):
             return False  # Missing evidence is not guessed.
-        if money(Decimal(quote['payoff_today'])) <= 0:
+        if money(Decimal(quote["payoff_today"])) <= 0:
             return False
 
         open_rows = list(
-            loan.payments.filter(status__in=LoanService.OPEN_INSTALLMENT_STATUSES)
-            .order_by('scheduled_date', 'created_at', 'id')
+            loan.payments.filter(
+                status__in=LoanService.OPEN_INSTALLMENT_STATUSES
+            ).order_by("scheduled_date", "created_at", "id")
         )
         cap = LoanService.regular_installment_amount(loan)
         if cap <= 0:
-            cap = max((money(r.amount or Decimal('0.00')) for r in open_rows), default=Decimal('0.00'))
+            cap = max(
+                (money(r.amount or Decimal("0.00")) for r in open_rows),
+                default=Decimal("0.00"),
+            )
         if cap <= 0:
             return False
         frequency_days = LoanService._schedule_frequency_days(loan)
         new_status = (
-            'unscheduled' if loan.status == 'stopped' or loan.collection_mode == 'interac' else 'scheduled'
+            "unscheduled"
+            if loan.status == "stopped" or loan.collection_mode == "interac"
+            else "scheduled"
         )
-        plan = [{
-            'row': r, 'key': str(r.pk), 'date': r.scheduled_date,
-            'original': r.original_date or r.scheduled_date,
-            'amount': money(r.amount or Decimal('0.00')),
-            'fee_only': LoanService.is_deferral_fee_payment(r),
-            'fixed': r.status == 'pending',
-        } for r in open_rows]
+        protected_ids = set(
+            LoanService._protected_in_flight_payments(loan).values_list("pk", flat=True)
+        )
+        plan = [
+            {
+                "row": r,
+                "key": str(r.pk),
+                "date": r.scheduled_date,
+                "original": r.original_date or r.scheduled_date,
+                "amount": money(r.amount or Decimal("0.00")),
+                "fee_only": LoanService.is_deferral_fee_payment(r),
+                "fixed": r.pk in protected_ids
+                or r.collection_attempts.filter(status="completed").exists()
+                or not r.scheduled_date or r.scheduled_date <= timezone.localdate()
+                or r.type != "scheduled"
+                or LoanService.is_non_installment_fee_payment(r),
+            }
+            for r in open_rows
+        ]
 
         def editable():
-            return [item for item in plan
-                    if not item['fee_only'] and not item['fixed'] and not item.get('removed')]
+            return [
+                item
+                for item in plan
+                if not item["fee_only"]
+                and not item["fixed"]
+                and not item.get("removed")
+            ]
 
         def simulate():
-            rows = [(item['key'], item['date'], item['amount'], item['fee_only'])
-                    for item in plan if not item.get('removed')]
+            rows = [
+                (item["key"], item["date"], item["amount"], item["fee_only"])
+                for item in plan
+                if not item.get("removed")
+            ]
             return LoanService._project_open_rows(loan, rows, quote)
 
         new_index = 0
         for _step in range(LoanService.TRUE_UP_MAX_STEPS):
             projected, remaining = simulate()
-            over = money(sum(
-                (Decimal(projected[item['key']]['credit']) for item in plan
-                 if not item.get('removed') and not item['fee_only']),
-                Decimal('0.00'),
-            ))
+            over = money(
+                sum(
+                    (
+                        Decimal(projected[item["key"]]["credit"])
+                        for item in plan
+                        if not item.get("removed") and not item["fee_only"]
+                    ),
+                    Decimal("0.00"),
+                )
+            )
+            rows = editable()
+            if rows:
+                # Correct the projected total, then spread it over the same
+                # dates/count. Re-project because paying principal earlier can
+                # change when flat interest stops accruing.
+                target = max(
+                    money(sum((item["amount"] for item in rows), Decimal("0.00"))
+                          + remaining - over),
+                    Decimal("0.00"),
+                )
+                amounts = LoanService.equal_installment_amounts(target, len(rows))
+                if amounts != [item["amount"] for item in rows]:
+                    for item, amount in zip(rows, amounts):
+                        item["amount"] = amount
+                    continue
             if remaining <= 0 and over <= 0:
                 break
-            rows = editable()
             if over > 0:
                 if not rows:
                     break  # Only in-flight rows left; any credit is shown, not hidden.
                 last = rows[-1]
-                if last['amount'] > over:
-                    last['amount'] = money(last['amount'] - over)
+                if last["amount"] > over:
+                    last["amount"] = money(last["amount"] - over)
                 else:
-                    last['removed'] = True
+                    last["removed"] = True
                 continue
-            if rows and rows[-1]['amount'] < cap:
+            if rows and rows[-1]["amount"] < cap:
                 last = rows[-1]
-                last['amount'] = money(min(cap, last['amount'] + remaining))
+                last["amount"] = money(min(cap, last["amount"] + remaining))
                 continue
-            anchor = next((item for item in reversed(plan) if not item.get('removed')), None)
-            original = (anchor['original'] if anchor else timezone.localdate()) + timedelta(days=frequency_days)
+            anchor = next(
+                (item for item in reversed(plan) if not item.get("removed")), None
+            )
+            original = (
+                anchor["original"] if anchor else timezone.localdate()
+            ) + timedelta(days=frequency_days)
             if original <= timezone.localdate():
                 original = timezone.localdate() + timedelta(days=frequency_days)
             fields = business_calendar.payment_date_fields(original)
             new_index += 1
-            plan.append({
-                'row': None, 'key': f'new-{new_index}', 'date': fields['scheduled_date'],
-                'original': fields['original_date'], 'fields': fields,
-                'amount': money(min(cap, remaining)), 'fee_only': False, 'fixed': False,
-            })
+            plan.append(
+                {
+                    "row": None,
+                    "key": f"new-{new_index}",
+                    "date": fields["scheduled_date"],
+                    "original": fields["original_date"],
+                    "fields": fields,
+                    "amount": money(min(cap, remaining)),
+                    "fee_only": False,
+                    "fixed": False,
+                }
+            )
         else:
-            logger.warning('Flat-interest true-up did not settle for loan %s; schedule left unchanged', loan.pk)
+            logger.warning(
+                "Flat-interest true-up did not settle for loan %s; schedule left unchanged",
+                loan.pk,
+            )
             return False
 
         changed = False
         for item in plan:
-            row = item['row']
+            row = item["row"]
+            if item["fixed"] or item["fee_only"]:
+                continue
             if row is None:
-                if not item.get('removed') and item['amount'] > 0:
+                if not item.get("removed") and item["amount"] > 0:
                     Payment.objects.create(
-                        loan=loan, amount=item['amount'], type='scheduled', status=new_status,
-                        **item['fields'],
+                        loan=loan,
+                        amount=item["amount"],
+                        type="scheduled",
+                        status=new_status,
+                        **item["fields"],
                     )
                     changed = True
                 continue
-            if item.get('removed') or item['amount'] <= 0:
+            if item.get("removed") or item["amount"] <= 0:
                 row.delete()
                 changed = True
-            elif money(row.amount or Decimal('0.00')) != item['amount']:
-                row.amount = item['amount']
+            elif money(row.amount or Decimal("0.00")) != item["amount"]:
+                row.amount = item["amount"]
                 row._suppress_payment_activity = True
-                row.save(update_fields=['amount'])
+                row.save(update_fields=["amount"])
                 changed = True
 
         # The contract follows the schedule: total = paid + still to collect.
-        completed = LoanService._installment_sum(loan, ('completed',))
-        open_total = LoanService._installment_sum(loan, LoanService.OPEN_INSTALLMENT_STATUSES)
+        completed = LoanService._installment_sum(loan, ("completed",))
+        open_total = LoanService._installment_sum(
+            loan, LoanService.OPEN_INSTALLMENT_STATUSES
+        )
         total = money(completed + open_total)
-        if (money(loan.balance or Decimal('0.00')), money(loan.total_amount or Decimal('0.00'))) != (open_total, total):
+        if (
+            money(loan.balance or Decimal("0.00")),
+            money(loan.total_amount or Decimal("0.00")),
+        ) != (open_total, total):
             loan.balance = open_total
             loan.total_amount = total
-            loan.fee = money(max(total - (loan.principal or Decimal('0.00')), Decimal('0.00')))
-            loan.save(update_fields=['balance', 'total_amount', 'fee', 'updated_at'])
+            loan.fee = money(
+                max(total - (loan.principal or Decimal("0.00")), Decimal("0.00"))
+            )
+            loan.save(update_fields=["balance", "total_amount", "fee", "updated_at"])
             changed = True
         return changed
 
