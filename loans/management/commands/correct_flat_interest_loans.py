@@ -1,5 +1,6 @@
 """Preview, apply, or restore the flat-interest to decreasing 29% correction."""
 import json
+import sys
 from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
@@ -13,7 +14,7 @@ class Command(BaseCommand):
     help = 'Default is a read-only preview. Apply/restore need a saved preview manifest.'
 
     def add_arguments(self, parser):
-        parser.add_argument('--manifest')
+        parser.add_argument('--manifest', help="Path to the saved preview, or - to read it from standard input.")
         actions = parser.add_mutually_exclusive_group()
         actions.add_argument('--apply', action='store_true')
         actions.add_argument('--restore', action='store_true')
@@ -32,7 +33,8 @@ class Command(BaseCommand):
         else:
             if not options['manifest']:
                 raise CommandError('A saved preview manifest is required.')
-            original = json.loads(Path(options['manifest']).read_text())
+            text = sys.stdin.read() if options['manifest'] == '-' else Path(options['manifest']).read_text()
+            original = json.loads(text)
             result = {'loans': []}
             for entry in original['loans']:
                 eligible = entry['outcome'] == ('applied' if options['restore'] else 'ready')
