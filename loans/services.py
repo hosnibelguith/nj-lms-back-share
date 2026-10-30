@@ -28,7 +28,7 @@ class LoanService:
     RECEIVED_PAYMENT_MAX_AGE_DAYS = 3
     DEFAULT_NSF_FEE_AMOUNT = Decimal('50.00')
     DEFAULT_BROKERAGE_PERCENT = Decimal('70.00')
-    DEFAULT_INTEREST_PERCENT = Decimal('35.00')
+    DEFAULT_INTEREST_PERCENT = Decimal('29.00')
     # Stopped loans still accept Interac/manual credits when PAD cannot run
     # (account closed / inactive). Do not reactivate; only reduce balance.
     STAFF_CREDIT_LOAN_STATUSES = ('active', 'defaulted', 'stopped')
@@ -738,7 +738,7 @@ class LoanService:
                 start_date=first_date,
                 num_payments=formula.default_number_of_payments,
                 frequency_days=formula.default_frequency_days,
-                interest_base=amounts['total_amount'],
+                interest_base=None,
             )
 
             fee = total_amount - principal
@@ -763,7 +763,7 @@ class LoanService:
             is_active=True,
             previous_loan=previous_loan,
             notes=notes,
-            interest_method=Loan.INTEREST_INITIAL_BALANCE,
+            interest_method=Loan.INTEREST_REMAINING_BALANCE,
         )
 
         if formula:

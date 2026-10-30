@@ -212,7 +212,7 @@ class Loan(models.Model):
     )
     INTEREST_INITIAL_BALANCE = 'initial_balance'
     INTEREST_REMAINING_BALANCE = 'remaining_balance'
-    # New applications are priced with flat interest on the initial balance
+    # Applications are priced on the remaining balance; flat interest stays for loans already created with it
     # (LoanService.create_initial_application). Anything else, including loans
     # priced before that rule, keeps the legacy method and its signed amounts.
     interest_method = models.CharField(

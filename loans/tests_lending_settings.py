@@ -168,9 +168,9 @@ class LendingSettingsTests(APITestCase):
 
         self.assertEqual(loan.pricing_brokerage_percent, Decimal("60.00"))
         self.assertEqual(loan.pricing_interest_percent, Decimal("20.00"))
-        # Flat interest on X = 500 + 300 brokerage: 800 * 20% / 365 * 56 days.
-        self.assertEqual(loan.interest_method, Loan.INTEREST_INITIAL_BALANCE)
-        self.assertEqual(loan.total_amount, Decimal("824.55"))
+        # Interest on the remaining balance, decreasing with each payment.
+        self.assertEqual(loan.interest_method, Loan.INTEREST_REMAINING_BALANCE)
+        self.assertEqual(loan.total_amount, Decimal("815.34"))
         self.formula.refresh_from_db()
         self.assertEqual(self.formula.brokerage_percent, Decimal("70.00"))
         self.assertEqual(self.formula.repayment_percent, Decimal("35.00"))

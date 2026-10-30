@@ -109,11 +109,11 @@ class FlatInterestScheduleTests(TestCase):
             self.assertLessEqual(max(editable) - min(editable), D('0.01'))
         self.assertEqual(loan.balance, sum((p.amount for p in rows), D('0')))
 
-    def test_new_applications_use_flat_interest_and_other_loans_stay_legacy(self):
+    def test_new_applications_use_decreasing_balance_interest_and_legacy_loans_stay_legacy(self):
         self.assertEqual(Loan(principal=D('100')).interest_method, Loan.INTEREST_REMAINING_BALANCE)
         LoanFormula.objects.filter(pk=self.formula.pk).update(is_default=True)
         loan = LoanService.create_initial_application(self.customer)
-        self.assertEqual(loan.interest_method, Loan.INTEREST_INITIAL_BALANCE)
+        self.assertEqual(loan.interest_method, Loan.INTEREST_REMAINING_BALANCE)
 
     def test_funding_trues_up_to_actual_term_and_ends_at_zero(self):
         loan = self.make_loan()
