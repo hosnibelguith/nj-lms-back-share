@@ -277,6 +277,24 @@ class BankingConnectTests(TestCase):
         self.assertTrue(loan.is_active)
         self.assertEqual(loan.bank_account_id, account.id)
 
+    def test_repeated_connect_for_a_running_sync_does_not_replace_the_connection(self):
+        (first, _) = self._connect(self.user_a)
+        self.assertEqual(first.status_code, 200, first.data)
+        (second, mocked_second) = self._connect(self.user_a)
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(second.data['status'], 'SYNCING')
+        mocked_second.assert_not_called()
+        connection = BankConnection.objects.get(customer=self.customer_a)
+        self.assertTrue(connection.is_active)
+
+    def test_connect_starts_a_new_sync_when_the_running_one_is_old(self):
+        old = BankConnection.objects.create(customer=self.customer_a, login_id=self.login_id, provider='flinks', is_active=True, sync_status='pending')
+        BankConnection.objects.filter(pk=old.pk).update(created_at=timezone.now() - timedelta(minutes=30))
+        (response, mocked) = self._connect(self.user_a)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(BankConnection.objects.filter(customer=self.customer_a).count(), 2)
+        mocked.assert_called_once()
+
     def test_reset_pending_connection_allows_reconnect(self):
         connection = BankConnection.objects.create(
             customer=self.customer_a,

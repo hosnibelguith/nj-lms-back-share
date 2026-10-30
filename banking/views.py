@@ -1,4 +1,5 @@
 import logging
+from datetime import timedelta
 
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
@@ -153,6 +154,25 @@ class ConnectBankView(CustomerPortalBaseView):
             return Response({
                 "message": "Banking verification completed.",
                 "status": "COMPLETED",
+            }, status=status.HTTP_200_OK)
+
+        # The browser retries this call when it times out. A repeat for a sync
+        # that is still running must not replace the connection receiving data.
+        if BankConnection.objects.filter(
+            customer=customer,
+            login_id=login_id,
+            is_active=True,
+            sync_status__in=['pending', 'syncing'],
+            created_at__gte=timezone.now() - timedelta(minutes=20),
+        ).exists():
+            logger.info(
+                'Flinks connect repeated for in-progress sync customer_id=%s login_id=%s',
+                customer.id,
+                mask_identifier(login_id),
+            )
+            return Response({
+                "message": "Bank connected successfully. Syncing data...",
+                "status": "SYNCING"
             }, status=status.HTTP_200_OK)
 
         BankConnection.objects.filter(customer=customer, is_active=True).update(is_active=False)
