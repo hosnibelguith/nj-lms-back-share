@@ -1,4 +1,5 @@
 import logging
+import threading
 from datetime import timedelta
 
 from rest_framework import permissions, status, viewsets
@@ -6,7 +7,8 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from django.db import transaction
+from django.conf import settings
+from django.db import connections, transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
 
@@ -114,6 +116,24 @@ class CustomerPortalBaseView(APIView):
         return request.user.customer_profile
 
 
+def _start_flinks_sync_after_commit(connection_id):
+    """Run the Flinks pull after the new connection is saved, off the request.
+
+    Where tasks run inside the request (CELERY_TASK_ALWAYS_EAGER) a slow Flinks
+    pull outlasts the 30 second limit, the request is killed and the new
+    connection is rolled back, so its LoginId is never stored.
+    """
+    def run_pull():
+        try:
+            fetch_flinks_accounts_only.delay(connection_id, most_recent_cached=True)
+        except Exception:
+            logger.exception('Flinks background sync failed connection_id=%s', connection_id)
+        finally:
+            connections.close_all()
+
+    transaction.on_commit(lambda: threading.Thread(target=run_pull, daemon=True).start())
+
+
 class ConnectBankView(CustomerPortalBaseView):
     def permission_denied(self, request, message=None, code=None):
         logger.warning(
@@ -185,7 +205,10 @@ class ConnectBankView(CustomerPortalBaseView):
             sync_status='pending',
         )
 
-        fetch_flinks_accounts_only.delay(str(connection.id), most_recent_cached=True)
+        if getattr(settings, 'FLINKS_CONNECT_IN_BACKGROUND', False):
+            _start_flinks_sync_after_commit(str(connection.id))
+        else:
+            fetch_flinks_accounts_only.delay(str(connection.id), most_recent_cached=True)
         logger.info(
             'Flinks sync task queued customer_id=%s connection_id=%s login_id=%s',
             customer.id,

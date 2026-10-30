@@ -295,6 +295,23 @@ class BankingConnectTests(TestCase):
         self.assertEqual(BankConnection.objects.filter(customer=self.customer_a).count(), 2)
         mocked.assert_called_once()
 
+    @override_settings(FLINKS_CONNECT_IN_BACKGROUND=True)
+    def test_connect_is_saved_and_returns_before_a_background_pull(self):
+        self.client.force_authenticate(user=self.user_a)
+        with patch('banking.views.threading.Thread') as thread, patch('banking.views.fetch_flinks_accounts_only.delay') as delay:
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post('/api/banking/connect/', {'login_id': self.login_id}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data['status'], 'SYNCING')
+            delay.assert_not_called()
+            thread.assert_called_once()
+            thread.return_value.start.assert_called_once()
+            connection = BankConnection.objects.get(customer=self.customer_a)
+            self.assertEqual(connection.login_id, self.login_id)
+            with patch('banking.views.connections'):
+                thread.call_args.kwargs['target']()
+            delay.assert_called_once_with(str(connection.id), most_recent_cached=True)
+
     def test_reset_pending_connection_allows_reconnect(self):
         connection = BankConnection.objects.create(
             customer=self.customer_a,

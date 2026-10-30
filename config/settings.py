@@ -362,6 +362,8 @@ CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
 
 CELERY_TASK_ALWAYS_EAGER = os.environ.get("CELERY_TASK_ALWAYS_EAGER", "False").lower() == "true"
 CELERY_TASK_EAGER_PROPAGATES = CELERY_TASK_ALWAYS_EAGER
+# Where tasks run inside the request, save a bank connection before its slow Flinks pull.
+FLINKS_CONNECT_IN_BACKGROUND = os.environ.get("FLINKS_CONNECT_IN_BACKGROUND", "False").lower() == "true"
 
 LOAN_WORKFLOW_REMINDERS_ENABLED = os.environ.get(
     "LOAN_WORKFLOW_REMINDERS_ENABLED",
