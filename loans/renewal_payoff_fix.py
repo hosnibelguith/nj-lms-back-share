@@ -30,8 +30,24 @@ def _note(renewal, in_flight):
     return note
 
 
+def _received_date(renewal):
+    from .services import LoanService
+    funded_day = timezone.localtime(renewal.funded_at).date()
+    return max(funded_day, timezone.localdate() - timedelta(days=LoanService.RECEIVED_PAYMENT_MAX_AGE_DAYS))
+
+
+def _payoff_on(previous, day):
+    """The payoff the receipt check uses, which is dated to the day the payoff is recorded."""
+    from .renewal import settlement_amount
+    from .services import LoanService
+    quote = LoanService.daily_payoff_breakdown(previous, as_of_date=day, check_stored_balance=False)
+    if quote.get('daily_payoff_available'):
+        return _money(quote['payoff_today'])
+    return _money(settlement_amount(previous))
+
+
 def plan(renewal):
-    from .renewal import processing_collection_summary, settlement_amount
+    from .renewal import processing_collection_summary
     previous = renewal.previous_loan
     result = {'renewal_loan_id': str(renewal.pk), 'customer': str(renewal.customer), 'previous_loan_id': str(previous.pk),
               'outcome': 'skipped', 'fingerprint': fingerprint(snapshot(previous)), 'summary': {}}
@@ -51,12 +67,12 @@ def plan(renewal):
     if withheld <= 0:
         return skip('Nothing was withheld for the old loan.')
     in_flight = processing_collection_summary(previous)
-    payoff_today = _money(settlement_amount(previous))
+    payoff_today = _payoff_on(previous, _received_date(renewal))
     to_record = max(Decimal('0'), min(withheld, payoff_today) - _money(in_flight['amount']))
     result['summary'] = {
         'withheld_from_customer': str(withheld), 'in_flight_count': in_flight['count'], 'in_flight_amount': str(in_flight['amount']),
         'to_record_on_old_loan': str(to_record), 'old_balance_before': str(previous.balance),
-        'old_payoff_today': str(payoff_today), 'withheld_above_payoff': str(max(Decimal('0'), withheld - payoff_today)),
+        'old_payoff_on_funding_date': str(payoff_today), 'withheld_above_payoff': str(max(Decimal('0'), withheld - payoff_today)),
         'sent_to_customer': str(_money(funding.amount)),
     }
     result['outcome'] = 'ready'
@@ -80,10 +96,8 @@ def apply_plan(renewal, planned):
     in_flight = processing_collection_summary(previous)
     payment_id = None
     if to_record > 0:
-        funded_day = timezone.localtime(renewal.funded_at).date()
-        earliest = timezone.localdate() - timedelta(days=LoanService.RECEIVED_PAYMENT_MAX_AGE_DAYS)
         payment = LoanService.record_payment(
-            previous, to_record, payment_type='manual', received_date=max(funded_day, earliest),
+            previous, to_record, payment_type='manual', received_date=_received_date(renewal),
             notes=_note(renewal, in_flight), user=None)
         payment_id = str(payment.pk)
     previous.refresh_from_db()
