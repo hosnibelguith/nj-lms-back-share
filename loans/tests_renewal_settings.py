@@ -196,7 +196,7 @@ class RenewalSettingsTests(APITestCase):
         self.lender.save(update_fields=["renewal_history_scope"])
         self.assertFalse(is_early_renewal_eligible(current))
 
-    def test_payment_before_the_last_processing_counts_as_refinance(self):
+    def test_payment_before_the_last_processing_follows_owner_policy(self):
         self.lender.renewal_max_remaining_payments = 2
         self.lender.renewal_processing_policy = "block"
         self.lender.save(update_fields=["renewal_max_remaining_payments", "renewal_processing_policy"])
@@ -204,6 +204,10 @@ class RenewalSettingsTests(APITestCase):
         earlier = loan.payments.filter(status="scheduled").order_by("scheduled_date").first()
         earlier.status = "pending"
         earlier.save(update_fields=["status"])
+        self.assertFalse(is_early_renewal_eligible(loan))
+        self.assertIn("processing", early_renewal_ineligible_reason(loan))
+        self.lender.renewal_processing_policy = "allow"
+        self.lender.save(update_fields=["renewal_processing_policy"])
         self.assertTrue(is_early_renewal_eligible(loan))
         sync_customer_status(loan)
         self.customer.refresh_from_db()
@@ -226,7 +230,7 @@ class RenewalSettingsTests(APITestCase):
         self.assertTrue(is_early_renewal_eligible(loan))
         self.assertEqual(settlement_amount(loan), before)
 
-    def test_mohawk_preserves_existing_renewal_funding_override(self):
+    def test_funding_rechecks_owner_rules(self):
         self.lender.renewal_processing_policy = "allow"
         self.lender.save(update_fields=["renewal_processing_policy"])
         loan = self._loan(remaining=0, balance=Decimal("200.00"))
@@ -249,10 +253,24 @@ class RenewalSettingsTests(APITestCase):
         self.customer.contract_completed = True
         self.customer.save(update_fields=["contract_completed", "updated_at"])
 
-        # Mohawk deliberately retains its deployed existing-renewal funding override.
-        LoanService.assert_renewal_ready_to_fund(new_loan)
+        with self.assertRaisesRegex(ValueError, "payments are still remaining"):
+            LoanService.assert_renewal_ready_to_fund(new_loan)
         new_loan.refresh_from_db()
         self.assertEqual(new_loan.status, "pending_funding")
+
+    def test_cash_plus_brokerage_percentage_is_a_separate_rule(self):
+        self.lender.renewal_min_repayment_percent = Decimal("50.00")
+        self.lender.renewal_min_cash_brokerage_repayment_percent = Decimal("50.00")
+        self.lender.save(update_fields=[
+            "renewal_min_repayment_percent",
+            "renewal_min_cash_brokerage_repayment_percent",
+        ])
+        loan = self._loan(collected=Decimal("300.00"), principal=Decimal("500.00"))
+        loan.pricing_brokerage_percent = Decimal("70.00")
+        loan.save(update_fields=["pricing_brokerage_percent"])
+        self.assertFalse(is_early_renewal_eligible(loan))
+        self._use_operators(cash_brokerage_repayment_percent="or")
+        self.assertTrue(is_early_renewal_eligible(loan))
 
     def test_returned_payment_after_funding_stays_on_the_old_loan(self):
         self.lender.renewal_max_remaining_payments = 1
@@ -321,6 +339,31 @@ class RenewalSettingsTests(APITestCase):
         )
         self.assertIn(self.customer.status, {"active", "collections", "renewals", "refinances"})
         self.assertNotIn(self.customer.status, {"eft_active", "interac_active", "eligible"})
+
+    def test_allowed_processing_bounce_reopens_refinanced_loan_with_nsf_workflow(self):
+        self.lender.renewal_processing_policy = "allow"
+        self.lender.renewal_min_repayment_percent = Decimal("1.00")
+        self.lender.save(update_fields=["renewal_processing_policy", "renewal_min_repayment_percent"])
+        old = self._loan(collected=Decimal("40.00"), balance=Decimal("200.00"))
+        pending = old.payments.get(status="scheduled")
+        pending.status = "pending"
+        pending.save(update_fields=["status"])
+        attempt = CollectionPayment.objects.create(
+            loan=old, payment=pending, amount=pending.amount, status="processing"
+        )
+        new = LoanService.start_early_renewal(self.customer, user=self.staff)
+        LoanService.complete_early_renewal_payoff(new, user=self.staff)
+        old.refresh_from_db()
+        self.assertEqual(old.status, "refinanced")
+
+        apply_collection_failure(attempt, reason="EftFailedInsufficientFunds", status="failed")
+        old.refresh_from_db()
+        pending.refresh_from_db()
+        # The normal NSF policy may immediately move the reopened loan into
+        # collections/defaulted; it must never remain finalized as refinanced.
+        self.assertIn(old.status, {"active", "defaulted"})
+        self.assertEqual(pending.status, "nsf")
+        self.assertTrue(old.payments.filter(notes__contains="Collection failure").exists())
 
     def test_customer_status_uses_only_the_existing_values(self):
         loan = self._loan()
@@ -486,7 +529,7 @@ class RenewalSettingsTests(APITestCase):
         initial = self.client.get("/api/loans/lending-settings/")
         self.assertEqual(
             initial.data["renewal_rule_operators"],
-            {"repayment_percent": "and", "completed_payments": "and", "stop_payment": "and", "processing": "and"},
+            {"repayment_percent": "and", "cash_brokerage_repayment_percent": "and", "completed_payments": "and", "stop_payment": "and", "processing": "and"},
         )
         saved = self.client.patch(
             "/api/loans/lending-settings/",

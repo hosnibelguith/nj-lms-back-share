@@ -109,6 +109,10 @@ class LoanService:
             'renewal_min_repayment_percent': LoanService.money(
                 getattr(lender, 'renewal_min_repayment_percent', None) or Decimal('1.00')
             ),
+            'renewal_min_cash_brokerage_repayment_percent': LoanService.money(
+                getattr(lender, 'renewal_min_cash_brokerage_repayment_percent', None)
+                or Decimal('0.00')
+            ),
             'renewal_percentage_basis': 'cash_principal',
             'renewal_stop_payment_policy': (
                 lender.renewal_stop_payment_policy
@@ -1095,8 +1099,11 @@ class LoanService:
         previous = getattr(loan, 'previous_loan', None)
         if previous is None:
             return
-        # Temporary Mohawk policy: processing collections on the previous loan
-        # do not block funding an existing renewal. Keep net-amount validation.
+        from loans.renewal import early_renewal_ineligible_reason
+
+        reason = early_renewal_ineligible_reason(previous)
+        if reason:
+            raise ValueError(reason)
         LoanService.disbursement_amount(loan)
 
     @staticmethod
@@ -1120,12 +1127,19 @@ class LoanService:
         payoff = settlement_amount(previous)
         processing = processing_collection_summary(previous)
         if processing['count']:
+            # The owner explicitly allowed the final in-flight installment(s).
+            # Leave that amount owing on the old loan until Zūm settles or returns it.
+            payoff = LoanService.money(max(Decimal('0.00'), payoff - processing['amount']))
             note = (
                 f'{note}\nProcessing payments excluded from payoff: '
                 f'{processing["count"]} totaling ${processing["amount"]}. '
                 'They stay on this loan until they settle or return.'
             )
         if payoff <= 0:
+            if processing['count']:
+                previous.status = 'refinanced'
+                previous.is_active = False
+                previous.save(update_fields=['status', 'is_active', 'updated_at'])
             if loan.renewal_payoff_amount is None:
                 loan.renewal_payoff_amount = Decimal('0.00')
                 loan.save(update_fields=['renewal_payoff_amount', 'updated_at'])
@@ -1138,6 +1152,11 @@ class LoanService:
             notes=note,
             user=user,
         )
+        if processing['count']:
+            previous.refresh_from_db()
+            previous.status = 'refinanced'
+            previous.is_active = False
+            previous.save(update_fields=['status', 'is_active', 'updated_at'])
         loan.renewal_payoff_amount = payoff
         loan.save(update_fields=['renewal_payoff_amount', 'updated_at'])
         from loans.collection_state import sync_customer_status

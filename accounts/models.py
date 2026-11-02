@@ -56,6 +56,11 @@ class Lender(models.Model):
         decimal_places=2,
         default=Decimal('1.00'),
     )
+    renewal_min_cash_brokerage_repayment_percent = models.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        default=Decimal('0.00'),
+    )
     renewal_percentage_basis = models.CharField(
         max_length=32,
         choices=[('cash_principal', 'Original cash principal only')],

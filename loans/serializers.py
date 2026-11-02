@@ -1231,6 +1231,13 @@ class LendingSettingsSerializer(serializers.Serializer):
         max_value=Decimal('100.00'),
         required=False,
     )
+    renewal_min_cash_brokerage_repayment_percent = serializers.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        min_value=Decimal('0.00'),
+        max_value=Decimal('100.00'),
+        required=False,
+    )
     renewal_stop_payment_policy = serializers.ChoiceField(
         choices=['block', 'allow'],
         required=False,

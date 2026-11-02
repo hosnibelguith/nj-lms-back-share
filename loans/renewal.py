@@ -30,7 +30,8 @@ MIN_COMPLETED_PAYMENTS = 1
 # Each rule after the first joins the result so far with "and" or "or".
 RENEWAL_RULES = (
     ('remaining_payments', 'Payments remaining'),
-    ('repayment_percent', 'Minimum repayment'),
+    ('repayment_percent', 'Minimum cash repayment'),
+    ('cash_brokerage_repayment_percent', 'Minimum cash plus brokerage repayment'),
     ('completed_payments', 'Completed payments'),
     ('stop_payment', 'No stop payment'),
     ('processing', 'No processing payment'),
@@ -87,6 +88,10 @@ def renewal_rules(lender=None) -> dict:
         'enabled': True if enabled is None else bool(enabled),
         'max_remaining': max_remaining,
         'min_repayment_percent': percent,
+        'min_cash_brokerage_repayment_percent': money(
+            getattr(lender, 'renewal_min_cash_brokerage_repayment_percent', None)
+            or Decimal('0.00')
+        ),
         'percentage_basis': 'cash_principal',
         'stop_payment_policy': stop_policy,
         'history_scope': history_scope,
@@ -258,6 +263,19 @@ def required_collected_amount(loan: Loan, rules: dict | None = None) -> Decimal:
     return money(principal * rules['min_repayment_percent'] / Decimal('100'))
 
 
+def required_cash_brokerage_collected_amount(loan: Loan, rules: dict | None = None) -> Decimal:
+    """Owner threshold on cash capital plus financed brokerage; interest is excluded."""
+    from loans.services import LoanService
+
+    rules = rules or rules_for_loan(loan)
+    financed_base = LoanService.initial_interest_base(loan)
+    return money(
+        financed_base
+        * rules['min_cash_brokerage_repayment_percent']
+        / Decimal('100')
+    )
+
+
 def remaining_window_for_loan(loan: Loan) -> dict:
     rules = rules_for_loan(loan)
     remaining = remaining_payment_count(loan)
@@ -271,9 +289,7 @@ def remaining_window_for_loan(loan: Loan) -> dict:
 
 
 def _processing_failure(loan: Loan, rules: dict) -> str | None:
-    # The installment before the last one may be processing. That pattern
-    # is a refinance, so it stays inside the remaining-payment window.
-    if has_processing_payment(loan) and not penultimate_is_processing(loan):
+    if has_processing_payment(loan):
         return 'Early renewal is unavailable while a collection is processing.'
     return None
 
@@ -318,6 +334,18 @@ def _repayment_percent_failure(loan: Loan, rules: dict) -> str | None:
     )
 
 
+def _cash_brokerage_repayment_percent_failure(loan: Loan, rules: dict) -> str | None:
+    collected = successfully_collected_amount(loan)
+    required = required_cash_brokerage_collected_amount(loan, rules)
+    if collected >= required:
+        return None
+    return (
+        f'Completed collections of ${collected} are below the required ${required} '
+        f'({rules["min_cash_brokerage_repayment_percent"]}% of cash principal plus '
+        'financed brokerage, excluding interest).'
+    )
+
+
 def _no_balance_failure(loan: Loan, rules: dict) -> str | None:
     if money(loan.balance or Decimal('0.00')) <= 0:
         return 'There is no remaining balance to renew against.'
@@ -340,6 +368,7 @@ def _renewal_checks(rules: dict) -> list:
         ('remaining_payments', _remaining_payments_failure),
         ('completed_payments', _completed_payments_failure),
         ('repayment_percent', _repayment_percent_failure),
+        ('cash_brokerage_repayment_percent', _cash_brokerage_repayment_percent_failure),
         (None, _no_balance_failure),
     ]
     return checks

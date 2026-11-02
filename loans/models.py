@@ -149,6 +149,7 @@ class Loan(models.Model):
         ('pending_funding', 'Pending Funding'),
         ('active', 'Active'),
         ('paid_off', 'Paid Off'),
+        ('refinanced', 'Refinanced - Settlement Pending'),
         ('defaulted', 'In Collections'),
         ('stopped', 'Stopped'),
     ]

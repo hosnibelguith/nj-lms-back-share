@@ -765,6 +765,7 @@ def apply_collection_failure(collection: CollectionPayment, *, reason: str, stat
 
     was_settled = collection.status == "completed"
     was_paid_off = Loan.objects.filter(pk=collection.loan_id, status="paid_off").exists()
+    was_refinanced = Loan.objects.filter(pk=collection.loan_id, status="refinanced").exists()
     collection.status = status
     collection.failure_reason = reason
     update_fields = ["status", "failure_reason", "updated_at"]
@@ -801,6 +802,10 @@ def apply_collection_failure(collection: CollectionPayment, *, reason: str, stat
 
     # No NSF fee or recovery on a loan that was already paid off or owes nothing.
     loan = Loan.objects.get(pk=collection.loan_id)
+    if was_refinanced:
+        loan.status = 'active'
+        loan.is_active = True
+        loan.save(update_fields=['status', 'is_active', 'updated_at'])
     quote = LoanService.daily_payoff_breakdown(loan, check_stored_balance=False)
     owes = (not quote.get("daily_payoff_available")) or LoanService.money(Decimal(quote["payoff_today"])) > 0
     if was_paid_off or not owes:
