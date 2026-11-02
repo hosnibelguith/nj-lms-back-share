@@ -31,7 +31,7 @@ def _note(renewal, in_flight):
 
 
 def plan(renewal):
-    from .renewal import processing_collection_summary
+    from .renewal import processing_collection_summary, settlement_amount
     previous = renewal.previous_loan
     result = {'renewal_loan_id': str(renewal.pk), 'customer': str(renewal.customer), 'previous_loan_id': str(previous.pk),
               'outcome': 'skipped', 'fingerprint': fingerprint(snapshot(previous)), 'summary': {}}
@@ -51,11 +51,13 @@ def plan(renewal):
     if withheld <= 0:
         return skip('Nothing was withheld for the old loan.')
     in_flight = processing_collection_summary(previous)
-    to_record = max(Decimal('0'), withheld - _money(in_flight['amount']))
+    payoff_today = _money(settlement_amount(previous))
+    to_record = max(Decimal('0'), min(withheld, payoff_today) - _money(in_flight['amount']))
     result['summary'] = {
         'withheld_from_customer': str(withheld), 'in_flight_count': in_flight['count'], 'in_flight_amount': str(in_flight['amount']),
         'to_record_on_old_loan': str(to_record), 'old_balance_before': str(previous.balance),
-        'old_payoff_today': str(_money(previous.balance)), 'sent_to_customer': str(_money(funding.amount)),
+        'old_payoff_today': str(payoff_today), 'withheld_above_payoff': str(max(Decimal('0'), withheld - payoff_today)),
+        'sent_to_customer': str(_money(funding.amount)),
     }
     result['outcome'] = 'ready'
     return result

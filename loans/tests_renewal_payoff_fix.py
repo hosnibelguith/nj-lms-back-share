@@ -63,6 +63,16 @@ class RenewalPayoffFixTests(TestCase):
         first.refresh_from_db()
         self.assertEqual(first.status, 'pending')
 
+    def test_the_recorded_amount_never_exceeds_the_payoff_today_minus_the_payment_in_flight(self):
+        previous, renewal, withheld, first = self.broken_renewal()
+        FundedPayment.objects.filter(loan=renewal).update(amount=D('250.00'))
+        planned = plan(renewal)
+        self.assertEqual(planned['summary']['to_record_on_old_loan'], str(withheld - first.amount))
+        self.assertEqual(planned['summary']['withheld_above_payoff'], str(renewal.principal - D('250.00') - withheld))
+        self.apply(renewal, planned)
+        previous.refresh_from_db()
+        self.assertEqual(previous.status, 'refinanced')
+
     def test_a_second_run_does_nothing(self):
         previous, renewal, _, _ = self.broken_renewal()
         self.apply(renewal, plan(renewal))
