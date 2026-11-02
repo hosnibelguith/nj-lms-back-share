@@ -1419,7 +1419,7 @@ class LoanService:
             customer_id = str(loan.customer_id)
             loan_id = str(loan.id)
             template_id = str(template.id)
-            extra_context = {'portal_url': f'{frontend_url}/login'}
+            extra_context = {'portal_url': f'{frontend_url}/customer/login'}
             tenant_database_alias = get_current_tenant_database()
             transaction.on_commit(
                 lambda: send_template_message.delay(
