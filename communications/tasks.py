@@ -156,7 +156,7 @@ def _expire_ibv_application(loan, today) -> bool:
                 str(template.id),
                 str(loan.id),
                 tenant_database_alias=get_current_tenant_database(),
-                extra_context={"portal_url": f"{frontend_url}/customer/login"},
+                extra_context={"portal_url": f"{frontend_url}/login"},
             )
         else:
             logger.warning("Workflow reminder template missing: %s", template_name)
