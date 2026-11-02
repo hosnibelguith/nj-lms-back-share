@@ -1569,7 +1569,25 @@ class FundingService:
         )
         from loans.services import LoanService
 
-        LoanService.finalize_early_renewal_funding(loan, user=user)
+        try:
+            LoanService.finalize_early_renewal_funding(loan, user=user)
+        except ValueError as exc:
+            # The money is already with Zūm, so this must not look like a failed funding.
+            # The payoff is retried when Zūm confirms, and staff are alerted now.
+            log_activity(
+                loan,
+                "system",
+                "Renewal Payoff Not Recorded",
+                f"Funding was sent but the previous loan's payoff could not be recorded: {exc}",
+                created_by=getattr(user, "id", "system"),
+                metadata={
+                    "funded_payment_id": str(funding.id),
+                    "staff_alert": True,
+                    "alert_kind": "renewal_payoff_not_recorded",
+                    "failure_reason": str(exc),
+                    "is_resolved": False,
+                },
+            )
 
         from activity.services import actor_label, resolve_funding_failure_alerts
 

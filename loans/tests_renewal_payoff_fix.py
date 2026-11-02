@@ -105,3 +105,35 @@ class RenewalPayoffFixTests(TestCase):
         previous, renewal, _, _ = self.broken_renewal()
         Loan.objects.filter(pk=previous.pk).update(status='paid_off')
         self.assertEqual(list(candidates()), [])
+
+
+@override_settings(SANDBOX_MODE=True)
+class RenewalFundingPreflightTests(TestCase):
+    setUp = fixtures.FlatInterestScheduleTests.setUp
+    make_loan = fixtures.FlatInterestScheduleTests.make_loan
+
+    def unfunded_renewal(self):
+        from .services import LoanService
+        previous = self.make_loan(method=Loan.INTEREST_REMAINING_BALANCE, funded_days_ago=10)
+        Loan.objects.filter(pk=previous.pk).update(pricing_interest_percent=D('29.00'))
+        previous.refresh_from_db()
+        renewal = Loan.objects.create(
+            customer=self.customer, formula=self.formula, principal=settlement_amount(previous) + D('300.00'), fee=D('0'),
+            total_amount=D('900.00'), balance=D('900.00'), status='pending_funding', is_active=False, previous_loan=previous)
+        return LoanService, previous, renewal
+
+    def test_the_check_passes_without_changing_either_loan(self):
+        service, previous, renewal = self.unfunded_renewal()
+        before = (previous.status, previous.balance, previous.payments.count())
+        service.assert_early_renewal_payoff_recordable(renewal)
+        previous.refresh_from_db()
+        renewal.refresh_from_db()
+        self.assertEqual(before, (previous.status, previous.balance, previous.payments.count()))
+        self.assertIsNone(renewal.renewal_payoff_amount)
+
+    def test_funding_is_refused_when_the_payoff_cannot_be_recorded(self):
+        from unittest import mock
+        service, previous, renewal = self.unfunded_renewal()
+        with mock.patch.object(service, 'record_payment', side_effect=ValueError('payoff mismatch')):
+            with self.assertRaisesMessage(ValueError, 'funding was not sent'):
+                service.assert_early_renewal_payoff_recordable(renewal)

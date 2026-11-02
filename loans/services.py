@@ -1105,6 +1105,26 @@ class LoanService:
         if reason:
             raise ValueError(reason)
         LoanService.disbursement_amount(loan)
+        LoanService.assert_early_renewal_payoff_recordable(loan)
+
+    class _PayoffDryRun(Exception):
+        pass
+
+    @staticmethod
+    def assert_early_renewal_payoff_recordable(loan: Loan) -> None:
+        """Run the payoff step in a rolled-back savepoint so funding is refused before money moves.
+
+        Recording the old loan's payoff happens after the payout. If it fails then,
+        the customer has the net money but the old loan stays open and keeps debiting.
+        """
+        try:
+            with transaction.atomic():
+                LoanService.complete_early_renewal_payoff(Loan.objects.select_related('previous_loan').get(pk=loan.pk))
+                raise LoanService._PayoffDryRun()
+        except LoanService._PayoffDryRun:
+            return
+        except ValueError as exc:
+            raise ValueError(f"The previous loan's payoff cannot be recorded, so funding was not sent: {exc}") from exc
 
     @staticmethod
     @transaction.atomic
