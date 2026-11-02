@@ -173,6 +173,7 @@ def account_payload(loan):
                           else quote.get('payoff_today'))
         rows.append({
             'id': f'attempt:{collection.pk}', 'date': day.isoformat(), 'kind': 'attempt',
+            'payment_id': str(collection.payment_id) if collection.payment_id else None,
             'amount': str(collection.amount), 'payment_total': '0.00',
             'interest': '0.00', 'principal': '0.00', 'fees_paid': '0.00',
             'balance_before': actual_balance, 'balance_after': None, 'status': collection.status,

@@ -149,6 +149,23 @@ class AccountHistoryTests(APITestCase):
         self.assertEqual(row['balance_before'], '875.50')
         self.assertIsNone(row['balance_after'])
 
+    def test_processing_attempt_exposes_linked_payment_id_for_ui_deduplication(self):
+        payment = Payment.objects.create(
+            loan=self.loan, amount=Decimal('109.19'), status='pending',
+            scheduled_date=self.today + timedelta(days=1),
+        )
+        collection = CollectionPayment.objects.create(
+            loan=self.loan, payment=payment, amount=payment.amount,
+            status='processing', initiated_at=timezone.now(),
+        )
+
+        row = next(
+            item for item in account_payload(self.loan)['transactions']
+            if item['id'] == f'attempt:{collection.pk}'
+        )
+
+        self.assertEqual(row['payment_id'], str(payment.pk))
+
     def test_open_schedule_exposes_projected_interest_and_principal(self):
         payment = Payment.objects.create(
             loan=self.loan, amount=Decimal('100'), status='scheduled',
