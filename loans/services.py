@@ -2209,7 +2209,7 @@ class LoanService:
         recalled; if it settles it shows as customer credit.
         """
         money = LoanService.money
-        if loan.status not in ('active', 'defaulted', 'stopped') or not loan.funded_at:
+        if loan.status not in ('active', 'defaulted', 'stopped', 'refinanced') or not loan.funded_at:
             return False
         quote = LoanService.daily_payoff_breakdown(loan, check_stored_balance=False)
         if not quote.get('daily_payoff_available') or money(Decimal(quote['payoff_today'])) > 0:

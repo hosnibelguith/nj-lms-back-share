@@ -365,6 +365,32 @@ class RenewalSettingsTests(APITestCase):
         self.assertEqual(pending.status, "nsf")
         self.assertTrue(old.payments.filter(notes__contains="Collection failure").exists())
 
+    def test_allowed_processing_settlement_closes_the_refinanced_loan(self):
+        from unittest import mock
+
+        from .zumrails import SettlementService
+        self.lender.renewal_processing_policy = "allow"
+        self.lender.renewal_min_repayment_percent = Decimal("1.00")
+        self.lender.save(update_fields=["renewal_processing_policy", "renewal_min_repayment_percent"])
+        old = self._loan(collected=Decimal("40.00"), balance=Decimal("200.00"))
+        pending = old.payments.get(status="scheduled")
+        pending.status = "pending"
+        pending.save(update_fields=["status"])
+        attempt = CollectionPayment.objects.create(
+            loan=old, payment=pending, amount=pending.amount, status="processing", processor="zumrails",
+            processor_transaction_id="tx-1", settlement_due_at=timezone.now() - timedelta(days=1),
+        )
+        new = LoanService.start_early_renewal(self.customer, user=self.staff)
+        LoanService.complete_early_renewal_payoff(new, user=self.staff)
+        old.refresh_from_db()
+        self.assertEqual(old.status, "refinanced")
+
+        with mock.patch.object(SettlementService, "sync_from_zum", side_effect=lambda c: c):
+            self.assertTrue(SettlementService.complete_if_eligible(attempt))
+        old.refresh_from_db()
+        self.assertEqual(old.status, "paid_off")
+        self.assertFalse(old.payments.filter(status__in=("scheduled", "unscheduled")).exists())
+
     def test_customer_status_uses_only_the_existing_values(self):
         loan = self._loan()
         sync_customer_status(loan)

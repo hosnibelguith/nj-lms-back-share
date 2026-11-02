@@ -2325,6 +2325,9 @@ class SettlementService:
         # Manual/Interac credits may have shortened the remaining schedule against
         # the last settled balance while this PAD was still processing.
         LoanService._trim_scheduled_payments_to_balance(collection.loan)
+        if collection.loan.status == "refinanced":
+            # The renewal already paid this loan off; closing waits only for this payment.
+            LoanService.close_if_fully_paid(collection.loan)
         log_activity(
             collection.loan,
             "payment_completed",
