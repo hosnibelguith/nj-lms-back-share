@@ -288,9 +288,25 @@ def remaining_window_for_loan(loan: Loan) -> dict:
     }
 
 
+def _eligible_again_note(loan: Loan) -> str:
+    """The day the last in-flight collection settles, when the customer can renew again."""
+    from django.utils import timezone
+
+    due = (
+        loan.collection_payments.filter(status='processing', settlement_due_at__isnull=False)
+        .order_by('-settlement_due_at')
+        .values_list('settlement_due_at', flat=True)
+        .first()
+    )
+    if due is None:
+        return ''
+    day = timezone.localtime(due).date()
+    return f' Eligible again on {day:%B} {day.day}, {day.year}.'
+
+
 def _processing_failure(loan: Loan, rules: dict) -> str | None:
     if has_processing_payment(loan):
-        return 'Early renewal is unavailable while a collection is processing.'
+        return 'Early renewal is unavailable while a collection is processing.' + _eligible_again_note(loan)
     return None
 
 
