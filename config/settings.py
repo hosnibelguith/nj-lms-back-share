@@ -506,6 +506,7 @@ if B2_STORAGE_ENABLED:
     }
 
 
+ARRIVE_ENABLED = os.environ.get("ARRIVE_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 ARRIVE_API_KEY = os.environ.get("ARRIVE_API_KEY", "")
 ARRIVE_WEBHOOK_URL = os.environ.get(
     "ARRIVE_WEBHOOK_URL",

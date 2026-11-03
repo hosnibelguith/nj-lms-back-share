@@ -340,7 +340,7 @@ class RenewalSettingsTests(APITestCase):
         self.assertIn(self.customer.status, {"active", "collections", "renewals", "refinances"})
         self.assertNotIn(self.customer.status, {"eft_active", "interac_active", "eligible"})
 
-    def test_allowed_processing_bounce_reopens_refinanced_loan_with_nsf_workflow(self):
+    def test_processing_payment_blocks_renewal_payoff_until_failure_is_confirmed(self):
         self.lender.renewal_processing_policy = "allow"
         self.lender.renewal_min_repayment_percent = Decimal("1.00")
         self.lender.save(update_fields=["renewal_processing_policy", "renewal_min_repayment_percent"])
@@ -352,20 +352,17 @@ class RenewalSettingsTests(APITestCase):
             loan=old, payment=pending, amount=pending.amount, status="processing"
         )
         new = LoanService.start_early_renewal(self.customer, user=self.staff)
-        LoanService.complete_early_renewal_payoff(new, user=self.staff)
+        with self.assertRaisesMessage(ValueError, "still processing"):
+            LoanService.complete_early_renewal_payoff(new, user=self.staff)
         old.refresh_from_db()
-        self.assertEqual(old.status, "refinanced")
+        self.assertEqual(old.status, "active")
 
         apply_collection_failure(attempt, reason="EftFailedInsufficientFunds", status="failed")
+        LoanService.complete_early_renewal_payoff(new, user=self.staff)
         old.refresh_from_db()
-        pending.refresh_from_db()
-        # The normal NSF policy may immediately move the reopened loan into
-        # collections/defaulted; it must never remain finalized as refinanced.
-        self.assertIn(old.status, {"active", "defaulted"})
-        self.assertEqual(pending.status, "nsf")
-        self.assertTrue(old.payments.filter(notes__contains="Collection failure").exists())
+        self.assertIn(old.status, {"paid_off", "refinanced"})
 
-    def test_allowed_processing_settlement_closes_the_refinanced_loan(self):
+    def test_processing_payment_blocks_renewal_payoff_until_settlement(self):
         from unittest import mock
 
         from .zumrails import SettlementService
@@ -381,12 +378,14 @@ class RenewalSettingsTests(APITestCase):
             processor_transaction_id="tx-1", settlement_due_at=timezone.now() - timedelta(days=1),
         )
         new = LoanService.start_early_renewal(self.customer, user=self.staff)
-        LoanService.complete_early_renewal_payoff(new, user=self.staff)
+        with self.assertRaisesMessage(ValueError, "still processing"):
+            LoanService.complete_early_renewal_payoff(new, user=self.staff)
         old.refresh_from_db()
-        self.assertEqual(old.status, "refinanced")
+        self.assertEqual(old.status, "active")
 
         with mock.patch.object(SettlementService, "sync_from_zum", side_effect=lambda c: c):
             self.assertTrue(SettlementService.complete_if_eligible(attempt))
+        LoanService.complete_early_renewal_payoff(new, user=self.staff)
         old.refresh_from_db()
         self.assertEqual(old.status, "paid_off")
         self.assertFalse(old.payments.filter(status__in=("scheduled", "unscheduled")).exists())

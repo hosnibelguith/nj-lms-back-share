@@ -20,6 +20,7 @@ from loans.zumrails import FundingService
 
 
 @override_settings(
+    ARRIVE_ENABLED=True,
     ARRIVE_API_KEY="test-arrive-key",
     ARRIVE_WEBHOOK_SECRET="test-webhook-secret",
     ARRIVE_WEBHOOK_URL="https://example.test/webhooks/lendstack/decision/",

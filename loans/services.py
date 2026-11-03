@@ -1147,13 +1147,9 @@ class LoanService:
         payoff = settlement_amount(previous)
         processing = processing_collection_summary(previous)
         if processing['count']:
-            # The owner explicitly allowed the final in-flight installment(s).
-            # Leave that amount owing on the old loan until Zūm settles or returns it.
-            payoff = LoanService.money(max(Decimal('0.00'), payoff - processing['amount']))
-            note = (
-                f'{note}\nProcessing payments excluded from payoff: '
-                f'{processing["count"]} totaling ${processing["amount"]}. '
-                'They stay on this loan until they settle or return.'
+            raise ValueError(
+                f'{processing["count"]} payment(s) totaling ${processing["amount"]} '
+                'are still processing. Wait for confirmation before completing the payoff.'
             )
         if payoff <= 0:
             if processing['count']:
@@ -1172,11 +1168,6 @@ class LoanService:
             notes=note,
             user=user,
         )
-        if processing['count']:
-            previous.refresh_from_db()
-            previous.status = 'refinanced'
-            previous.is_active = False
-            previous.save(update_fields=['status', 'is_active', 'updated_at'])
         loan.renewal_payoff_amount = payoff
         loan.save(update_fields=['renewal_payoff_amount', 'updated_at'])
         from loans.collection_state import sync_customer_status
@@ -2478,12 +2469,7 @@ class LoanService:
 
     @staticmethod
     def assert_receipt_within_payoff(loan: Loan, amount: Decimal, *, as_of_date=None) -> None:
-        """Refuse a staff receipt that would overpay today's daily-interest payoff.
-
-        A collection still processing will also reduce the payoff, so it is
-        counted before the new receipt; otherwise the customer is overpaid
-        when it settles.
-        """
+        """Refuse payoff receipts until in-flight collections are confirmed."""
         money = LoanService.money
         quote = LoanService.daily_payoff_breakdown(loan, as_of_date=as_of_date, check_stored_balance=False)
         if not quote.get('daily_payoff_available'):
@@ -2494,14 +2480,14 @@ class LoanService:
              if not (c.payment_id and LoanService.is_deferral_fee_payment(c.payment))),
             Decimal('0.00'),
         ))
-        limit = money(max(payoff - in_flight, Decimal('0.00')))
+        limit = money(max(payoff - in_flight, Decimal("0.00")))
+        if in_flight > 0 and money(amount) >= limit:
+            raise ValueError(
+                f'A ${in_flight} collection is still processing. '
+                'Wait for it to settle or return before recording a payoff receipt.'
+            )
         if money(amount) <= limit:
             return
-        if in_flight > 0:
-            raise ValueError(
-                f'A ${in_flight} collection is still processing and the payoff is ${payoff}. '
-                f'Record at most ${limit}, or wait for the collection to settle.'
-            )
         raise ValueError(f'Amount exceeds the payoff of ${payoff}; the customer would be overpaid.')
 
     @staticmethod
