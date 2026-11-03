@@ -89,12 +89,13 @@ class ActionSequenceTests(TestCase):
         from loans.accounting import account_payload
         self.assertEqual(account_payload(self.loan)['breakdown']['unapplied_credit'], '0.00')
 
-    def test_payoff_while_eft_in_flight_counts_the_in_flight_amount(self):
+    def test_payoff_while_eft_in_flight_waits_for_confirmation(self):
         in_flight = self.put_first_installment_in_flight()
         payoff = Decimal(LoanService.daily_payoff_breakdown(self.loan)['payoff_today'])
         with self.assertRaisesMessage(ValueError, 'still processing'):
             LoanService.record_payment(self.loan, payoff, 'etransfer')
-        LoanService.record_payment(self.loan, payoff - in_flight.amount, 'etransfer')
+        with self.assertRaisesMessage(ValueError, 'still processing'):
+            LoanService.record_payment(self.loan, payoff - in_flight.amount, 'etransfer')
 
     def test_nsf_and_complete_are_refused_on_a_paid_off_loan(self):
         from accounts.models import User

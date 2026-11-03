@@ -1,3 +1,4 @@
+from django.conf import settings
 from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -24,6 +25,8 @@ class ArriveApiKeyPermission(permissions.BasePermission):
     message = "Invalid API key."
 
     def has_permission(self, request, view):
+        if not settings.ARRIVE_ENABLED:
+            return False
         token = extract_bearer_token(request.headers.get("Authorization"))
         return arrive_api_key_valid(token)
 
@@ -78,6 +81,8 @@ class ArriveHandoffExchangeView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+        if not settings.ARRIVE_ENABLED:
+            return Response({"detail": "Arrive integration is disabled."}, status=status.HTTP_404_NOT_FOUND)
         serializer = ArriveHandoffSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
